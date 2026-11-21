@@ -15,7 +15,21 @@ const env = {
 	...process.env,
 	PATH: fs.existsSync(cargoBinDir) ? `${cargoBinDir}${path.delimiter}${process.env.PATH ?? ''}` : process.env.PATH,
 };
-const xwinEnv = { ...env, XWIN_CACHE_DIR: xwinCacheDir };
+// cargo-xwin symlinks `clang-cl` to the first `clang` on PATH (swapping the macOS `/usr/bin/clang` shim for
+// `xcrun --find clang`). A ccache masquerade dir (e.g. /opt/homebrew/opt/ccache/libexec) would win that lookup,
+// and ccache invoked as `clang-cl` then fails looking for a real `clang-cl`, so drop those dirs for xwin builds.
+function isCcacheMasqueradeDir(directory) {
+	try {
+		return path.basename(fs.realpathSync(path.join(directory, 'clang'))) === 'ccache';
+	} catch {
+		return false;
+	}
+}
+const xwinPath = (env.PATH ?? '')
+	.split(path.delimiter)
+	.filter(directory => directory && !isCcacheMasqueradeDir(directory))
+	.join(path.delimiter);
+const xwinEnv = { ...env, PATH: xwinPath, XWIN_CACHE_DIR: xwinCacheDir };
 
 const targetConfigs = [
 	{ target: 'aarch64-apple-darwin', outputName: 'dinoco_vscode-darwin-arm64', platform: 'macos' },
@@ -414,6 +428,15 @@ if (localTargets.length > 0) {
 		runCommand('rustup', ['target', 'add', ...missingTargets], { cwd: workspaceRoot });
 	} else {
 		console.log('\nAll locally compiled Rust targets are already installed.');
+	}
+
+	// cargo-xwin links llvm-lib/llvm-ar/llvm-dlltool from rustup's llvm-tools; cc-rs needs llvm-lib for psm/stacker.
+	if (needsXwin) {
+		const installedComponents = runCommand('rustup', ['component', 'list', '--installed'], { cwd: workspaceRoot, capture: true }).stdout.split(/\r?\n/);
+		if (!installedComponents.some(component => component.startsWith('llvm-tools'))) {
+			console.log('\nInstalling the llvm-tools Rust component for cargo-xwin...');
+			runCommand('rustup', ['component', 'add', 'llvm-tools'], { cwd: workspaceRoot });
+		}
 	}
 }
 
