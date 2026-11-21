@@ -1302,15 +1302,15 @@ async fn adopt_legacy_mysql_history(adapter: &MySqlAdapter) -> anyhow::Result<()
     Ok(())
 }
 
-fn sqlite_identifier(identifier: &str) -> String {
+pub(crate) fn sqlite_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
-fn postgres_identifier(identifier: &str) -> String {
+pub(crate) fn postgres_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
-fn mysql_identifier(identifier: &str) -> String {
+pub(crate) fn mysql_identifier(identifier: &str) -> String {
     format!("`{}`", identifier.replace('`', "``"))
 }
 
@@ -2320,13 +2320,13 @@ fn ensure_sqlite_migration_checksum_guard(transaction: &rusqlite::Transaction<'_
     Ok(())
 }
 
-fn escape_sql_literal(value: &str) -> String {
+pub(crate) fn escape_sql_literal(value: &str) -> String {
     value.replace('\'', "''")
 }
 
 /// MySQL also treats backslashes in string literals as escapes, unless the
 /// `NO_BACKSLASH_ESCAPES` SQL mode is set.
-fn escape_mysql_literal(value: &str) -> String {
+pub(crate) fn escape_mysql_literal(value: &str) -> String {
     value.replace('\\', "\\\\").replace('\'', "''")
 }
 
@@ -2357,4 +2357,146 @@ where
         }
     }
     Ok(enums)
+}
+
+/// What `dinoco db reset` deletes: every table and enum type of the database.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResetContents {
+    pub tables: Vec<String>,
+    /// PostgreSQL enum types. MySQL and SQLite keep enums in their columns.
+    pub enums: Vec<String>,
+    /// The PostgreSQL publications of `dinoco::watch`, which would outlive
+    /// their tables.
+    pub publications: Vec<String>,
+}
+
+impl ResetContents {
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty() && self.enums.is_empty() && self.publications.is_empty()
+    }
+}
+
+impl CliDatabase {
+    /// Every table (Dinoco's migration history included) and enum type the
+    /// database holds.
+    pub async fn reset_contents(&self) -> anyhow::Result<ResetContents> {
+        match self {
+            Self::Postgres(adapter) => postgres_reset_contents(adapter).await,
+            Self::PgBouncer(adapter) => postgres_reset_contents(adapter.inner()).await,
+            Self::Mysql(adapter) => {
+                let mut conn = adapter.pool.get_conn().await.context("failed to get mysql connection from pool")?;
+                let tables = conn
+                    .query(
+                        "SELECT TABLE_NAME FROM information_schema.TABLES \
+                         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
+                    )
+                    .await?;
+                Ok(ResetContents { tables, ..ResetContents::default() })
+            }
+            Self::Sqlite(adapter) => {
+                let conn = adapter.pool.get().await.context("failed to get sqlite connection from pool")?;
+                let tables = conn
+                    .interact(|conn| -> rusqlite::Result<Vec<String>> {
+                        let mut statement = conn.prepare(
+                            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                        )?;
+                        statement.query_map([], |row| row.get(0))?.collect()
+                    })
+                    .await
+                    .map_err(|err| anyhow::anyhow!(err.to_string()))??;
+                Ok(ResetContents { tables, ..ResetContents::default() })
+            }
+        }
+    }
+
+    /// Drops `contents` in one go, foreign keys between the tables included,
+    /// while holding the migration lock so no migration runs meanwhile.
+    pub async fn reset(&self, contents: &ResetContents) -> anyhow::Result<()> {
+        match self {
+            Self::Postgres(adapter) => reset_postgres(adapter, contents).await,
+            Self::PgBouncer(adapter) => reset_postgres(adapter.inner(), contents).await,
+            Self::Mysql(adapter) => {
+                if contents.tables.is_empty() {
+                    return Ok(());
+                }
+                let mut conn = adapter.pool.get_conn().await.context("failed to get mysql connection from pool")?;
+                acquire_mysql_migration_lock(&mut conn).await?;
+                let tables = contents.tables.iter().map(|table| mysql_identifier(table)).collect::<Vec<_>>().join(", ");
+                let execution = async {
+                    conn.query_drop("SET FOREIGN_KEY_CHECKS = 0").await?;
+                    let dropped = conn.query_drop(format!("DROP TABLE IF EXISTS {tables}")).await;
+                    conn.query_drop("SET FOREIGN_KEY_CHECKS = 1").await?;
+                    dropped.map_err(anyhow::Error::from)
+                }
+                .await;
+                release_mysql_migration_lock(&mut conn, execution).await
+            }
+            Self::Sqlite(adapter) => {
+                let conn = adapter.pool.get().await.context("failed to get sqlite connection from pool")?;
+                let tables = contents.tables.clone();
+                conn.interact(move |conn| -> rusqlite::Result<()> {
+                    conn.pragma_update(None, "foreign_keys", false)?;
+                    let dropped = (|| {
+                        let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                        for table in &tables {
+                            transaction.execute_batch(&format!("DROP TABLE IF EXISTS {}", sqlite_identifier(table)))?;
+                        }
+                        transaction.commit()
+                    })();
+                    conn.pragma_update(None, "foreign_keys", true)?;
+                    dropped
+                })
+                .await
+                .map_err(|err| anyhow::anyhow!(err.to_string()))??;
+                Ok(())
+            }
+        }
+    }
+}
+
+async fn postgres_reset_contents(adapter: &PostgresAdapter) -> anyhow::Result<ResetContents> {
+    let conn = adapter.pool.get().await.context("failed to get postgres connection from pool")?;
+    let names = |rows: Vec<dinoco_engine::tokio_postgres::Row>| {
+        rows.iter().map(|row| row.try_get::<_, String>(0)).collect::<Result<Vec<_>, _>>()
+    };
+    let tables =
+        names(conn.query("SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename", &[]).await?)?;
+    let enums = names(
+        conn.query(
+            "SELECT t.typname FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+             WHERE n.nspname = 'public' AND t.typtype = 'e' ORDER BY t.typname",
+            &[],
+        )
+        .await?,
+    )?;
+    let publications = names(
+        conn.query(
+            "SELECT pubname FROM pg_catalog.pg_publication WHERE pubname LIKE 'dinoco\\_watch\\_%' ORDER BY pubname",
+            &[],
+        )
+        .await?,
+    )?;
+    Ok(ResetContents { tables, enums, publications })
+}
+
+async fn reset_postgres(adapter: &PostgresAdapter, contents: &ResetContents) -> anyhow::Result<()> {
+    let mut statements = Vec::new();
+    for publication in &contents.publications {
+        statements.push(format!("DROP PUBLICATION IF EXISTS {}", postgres_identifier(publication)));
+    }
+    if !contents.tables.is_empty() {
+        let tables = contents
+            .tables
+            .iter()
+            .map(|table| format!("public.{}", postgres_identifier(table)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        statements.push(format!("DROP TABLE IF EXISTS {tables} CASCADE"));
+    }
+    if !contents.enums.is_empty() {
+        let enums =
+            contents.enums.iter().map(|name| format!("public.{}", postgres_identifier(name))).collect::<Vec<_>>().join(", ");
+        statements.push(format!("DROP TYPE IF EXISTS {enums} CASCADE"));
+    }
+    execute_postgres_transaction(adapter, &statements).await
 }

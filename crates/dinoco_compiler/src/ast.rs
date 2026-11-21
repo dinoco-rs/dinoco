@@ -214,6 +214,12 @@ impl Model {
     pub fn attributes(&self, name: &str) -> impl Iterator<Item = &Attribute> {
         self.attributes.iter().filter(move |attribute| attribute.name == name)
     }
+
+    /// Whether the model declares `@@with_watch_changes`: its changes can be
+    /// streamed from the database log with `dinoco::watch`.
+    pub fn watches_changes(&self) -> bool {
+        self.attribute("with_watch_changes").is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

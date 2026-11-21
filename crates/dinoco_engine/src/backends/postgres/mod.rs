@@ -7,7 +7,12 @@ use tokio_postgres::types::{IsNull, Json, Kind, ToSql, Type, WrongType};
 use tokio_postgres::{NoTls, RowStream};
 
 mod compiler;
+#[cfg(feature = "watch")]
+mod replication;
 mod tls;
+
+#[cfg(feature = "watch")]
+pub use replication::{PostgresChangeStream, PostgresWatchRow, ReplicationServerError};
 
 use super::Decode;
 use super::sql::Dialect;

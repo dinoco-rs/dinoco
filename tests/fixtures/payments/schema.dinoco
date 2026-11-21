@@ -8,6 +8,7 @@
 config {
     database = "postgresql"
     database_url = env("DATABASE_URL")
+    replication_url = env("REPLICATION_DATABASE_URL")
 }
 
 enum ChargeStatus {
@@ -134,6 +135,8 @@ model Pix {
     profit            Profit?        @relation(fields: [profit_id], references: [id])
     background_job    BackgroundJob? @relation(fields: [background_job_id], references: [id])
     supports          Support[]
+
+    @@with_watch_changes
 }
 
 model Ticket {

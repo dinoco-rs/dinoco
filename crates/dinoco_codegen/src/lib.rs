@@ -263,13 +263,17 @@ fn build_model(model: &Model, schema: &Schema) -> tf::Model {
     }
 
     let table_name = model_table_name(model);
+    let mut attributes = vec![
+        "#[serde(crate = \"::dinoco::serde\")]".to_string(),
+        format!("#[dinoco(table_name = \"{}\")]", escape_rust_string(&table_name)),
+    ];
+    if model.watches_changes() {
+        attributes.push("#[dinoco(watch_changes)]".to_string());
+    }
     tf::Model {
         name: model.name.clone(),
         derives: derives.into_iter().map(str::to_string).collect(),
-        attributes: vec![
-            "#[serde(crate = \"::dinoco::serde\")]".to_string(),
-            format!("#[dinoco(table_name = \"{}\")]", escape_rust_string(&table_name)),
-        ],
+        attributes,
         table_name,
         imports: Vec::new(),
         fields,
@@ -332,6 +336,12 @@ pub fn render_dinoco_mod_for(schema: &Schema, workspace: Option<&str>, modules: 
     let min_connection = config_integer(config, "min_connection").unwrap_or(2);
     let max_connection = config_integer(config, "max_connection").unwrap_or(10);
     let read_replica_envs = config_env_array(config, "read_replicas");
+    let replication_url_env = config
+        .and_then(|config| config.entries.iter().find(|entry| entry.key == "replication_url"))
+        .and_then(|entry| match &entry.value {
+            ConfigValue::Env(value) => Some(value.as_str()),
+            _ => None,
+        });
 
     let mut out = String::from("#![allow(unused)]\n\n");
     out.push_str("pub mod models;\n");
@@ -410,7 +420,20 @@ pub fn render_dinoco_mod_for(schema: &Schema, workspace: Option<&str>, modules: 
         }
     }
     out.push_str("    ];\n");
-    out.push_str(&format!("    Ok(client.with_read_replicas(read_replicas).with_logger({with_logger}))\n"));
+    match replication_url_env {
+        // `dinoco::watch` connects as the replication user; an application
+        // that does not watch can run without the variable.
+        Some(env_name) => {
+            out.push_str(&format!(
+                "    let client = client.with_read_replicas(read_replicas).with_logger({with_logger});\n"
+            ));
+            out.push_str(&format!(
+                "    Ok(match std::env::var(\"{}\") {{\n        Ok(url) => client.with_replication_url(url),\n        Err(_) => client,\n    }})\n",
+                escape_rust_string(env_name)
+            ));
+        }
+        None => out.push_str(&format!("    Ok(client.with_read_replicas(read_replicas).with_logger({with_logger}))\n")),
+    }
     out.push_str("}\n");
     out
 }

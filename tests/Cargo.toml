@@ -74,6 +74,18 @@ name = "dinoco_deferred_features"
 path = "tests/dinoco/deferred_features.rs"
 
 [[test]]
+name = "dinoco_cli_watch_setup"
+path = "tests/dinoco_cli/watch_setup.rs"
+
+[[test]]
+name = "dinoco_cli_reset"
+path = "tests/dinoco_cli/reset.rs"
+
+[[test]]
+name = "dinoco_watch"
+path = "tests/dinoco/watch.rs"
+
+[[test]]
 name = "dinoco_transactions"
 path = "tests/dinoco/transactions.rs"
 

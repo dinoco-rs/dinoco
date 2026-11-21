@@ -1245,6 +1245,10 @@ fn attribute_description(name: &str) -> Option<&'static str> {
         ),
         "fulltexts" => Some("`@@fulltexts([...])` creates a composite full-text index for String fields."),
         "table_name" => Some("`@@table_name(\"...\")` maps the model to a database table name."),
+        "with_watch_changes" => Some(
+            "`@@with_watch_changes` lets `dinoco::watch` stream the model's changes from the database log (the \
+             PostgreSQL WAL or the MySQL binlog). Requires `replication_url` in the config block.",
+        ),
         "default" => Some("`@default(...)` supplies a literal, enum, or generated default value."),
         "relation" => {
             Some("`@relation(...)` defines foreign keys, references, relation names, and referential actions.")

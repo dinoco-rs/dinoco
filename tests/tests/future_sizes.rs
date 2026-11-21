@@ -21,7 +21,7 @@ use std::mem::{size_of, size_of_val};
 use dinoco::{
     Backend, DinocoClient, SqliteAdapter, TransactionContext, TransactionError, count, delete, delete_many, exists,
     find_and_update, find_first, find_many, insert_into, insert_many, transaction, transaction_with_error, update,
-    update_many,
+    update_many, watch,
 };
 use models::*;
 
@@ -106,6 +106,12 @@ const TRANSACTION_RETURNING_THREE_MODELS: usize = 1240;
 
 // An application handler that keeps a model across awaits.
 const HANDLER: usize = 616;
+
+// `watch(...).observer(...)`: the filter and the handler. The change stream
+// (connection, buffers, the table's description) and the handler's futures
+// run boxed, once per watch, for as long as it runs.
+const WATCH_OBSERVER: usize = 32;
+const WATCH_OBSERVER_ASYNC_HANDLER: usize = 48;
 
 struct Sizes {
     rows: Vec<(&'static str, usize, usize)>,
@@ -371,6 +377,30 @@ async fn handler_futures_stay_within_budget() {
     sizes.future("handler holding a SupportMessage", HANDLER, reply_to_message(&client));
 
     sizes.check("Handler futures");
+}
+
+#[tokio::test]
+async fn watch_futures_stay_within_budget() {
+    let client = client().await;
+    let mut sizes = Sizes::new();
+
+    sizes.future(
+        "watch::<Pix>().filter().on_event(sync).observer()",
+        WATCH_OBSERVER,
+        watch::<Pix>().filter(|pix| pix.paid_at.is_some()).on_event(|_| {}).observer(&client),
+    );
+    sizes.future(
+        "watch::<Pix>().on_event(async).observer()",
+        WATCH_OBSERVER_ASYNC_HANDLER,
+        watch::<Pix>()
+            .on_event(|event| async move {
+                drop(event);
+                Ok::<(), anyhow::Error>(())
+            })
+            .observer(&client),
+    );
+
+    sizes.check("Watch futures");
 }
 
 async fn reply_to_message(client: &DinocoClient) -> anyhow::Result<()> {

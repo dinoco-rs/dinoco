@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use inquire::error::InquireError;
 use inquire::ui::{Color, RenderConfig, StyleSheet, Styled};
-use inquire::{Confirm, Select};
+use inquire::{Confirm, Select, Text};
 
 use crate::error::CliError;
 
@@ -88,6 +88,12 @@ pub fn select<T>(question: &str, choices: Vec<Choice<T>>, cursor: usize) -> Resu
 pub fn confirm(question: &str, default: bool) -> Result<bool, CliError> {
     ensure_interactive(question)?;
     Confirm::new(question).with_default(default).with_help_message(CONFIRM_HELP).prompt().map_err(prompt_error)
+}
+
+/// Asks for a line of text.
+pub fn text(question: &str) -> Result<String, CliError> {
+    ensure_interactive(question)?;
+    Text::new(question).with_help_message("Press Enter to submit. Esc cancels.").prompt().map_err(prompt_error)
 }
 
 fn ensure_interactive(question: &str) -> Result<(), CliError> {

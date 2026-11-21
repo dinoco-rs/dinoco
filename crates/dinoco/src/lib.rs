@@ -15,6 +15,8 @@ mod seed;
 mod testing;
 mod transaction;
 mod update;
+#[cfg(feature = "watch")]
+mod watch;
 
 /// Everything `dinoco/transform.rs` uses — `DinocoTransformer`, `Schema`,
 /// `Model`, `Enum`, `Field`, `Variant`, `Relation`, `ImplBlock`, `ImplMethod`,
@@ -35,7 +37,7 @@ pub use async_trait::async_trait;
 pub use dinoco_derives::{DinocoEnum, DinocoRuntimeEnum, DinocoRuntimeStruct, Entity, EntityExtend, Extend};
 pub use dinoco_engine::*;
 #[doc(hidden)]
-pub use dinoco_engine::{__dinoco_mysql, __dinoco_pluck_column, __dinoco_postgres, __dinoco_sqlite};
+pub use dinoco_engine::{__dinoco_mysql, __dinoco_pluck_column, __dinoco_postgres, __dinoco_sqlite, __dinoco_watch};
 pub use serde;
 
 pub use aggregate::*;
@@ -55,3 +57,5 @@ pub use seed::__run_seed;
 pub use testing::*;
 pub use transaction::*;
 pub use update::*;
+#[cfg(feature = "watch")]
+pub use watch::*;

@@ -1340,7 +1340,7 @@ fn is_primary_key_field(model: &Model, field: &ModelField) -> bool {
             .is_some_and(|fields| fields.contains(&field.name.as_str()))
 }
 
-fn model_table_name(model: &Model) -> String {
+pub(crate) fn model_table_name(model: &Model) -> String {
     model
         .attribute("table_name")
         .and_then(|attribute| attribute.arguments.first())

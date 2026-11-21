@@ -584,7 +584,8 @@ pub fn derive_extend(input: TokenStream) -> TokenStream {
 
 fn expand_entity(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let name = input.ident;
-    let table_name = parse_table_name(&input.attrs)?.ok_or_else(|| {
+    let entity_attributes = parse_entity_attributes(&input.attrs)?;
+    let table_name = entity_attributes.table_name.ok_or_else(|| {
         syn::Error::new_spanned(&name, "Entity requires #[dinoco(table_name = \"...\")] on the struct")
     })?;
 
@@ -877,6 +878,42 @@ fn expand_entity(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             quote! { #ident: ::core::option::Option::None }
         })
         .collect::<Vec<_>>();
+
+    let watch_impl = if entity_attributes.watch_changes {
+        let postgres_watch_initializers = scalar_fields.iter().enumerate().map(|(index, field)| {
+            let ident = &field.ident;
+            let name = &field.name;
+            let column = quote! { row.column(#index, #name)? };
+            let value = if !is_datetime(option_inner(&field.ty).unwrap_or(&field.ty)) {
+                quote! { row.get(#column)? }
+            } else if field.is_option {
+                quote! { row.optional_datetime_at(#column)? }
+            } else {
+                quote! { row.datetime_at(#column)? }
+            };
+            quote! { #ident: #value }
+        });
+
+        quote! {
+            ::dinoco::__dinoco_watch! {
+                impl ::dinoco::DinocoWatch for #name {
+                    ::dinoco::__dinoco_postgres! {
+                        fn from_postgres_watch_row(
+                            row: &::dinoco::PostgresWatchRow,
+                        ) -> ::core::option::Option<Self> {
+                            ::core::option::Option::Some(Self {
+                                #(#postgres_watch_initializers,)*
+                                #(#relation_initializers,)*
+                                #(#many_to_many_key_initializers,)*
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
 
     let field_slot_arms = scalar_fields.iter().map(|field| {
         let ident = &field.ident;
@@ -1538,6 +1575,7 @@ fn expand_entity(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         #(#relation_apply_impls)*
         #(#belongs_to_binders)*
         #count_apply_impl
+        #watch_impl
     })
 }
 
@@ -2344,8 +2382,17 @@ impl ParsedExtendField {
     }
 }
 
-fn parse_table_name(attrs: &[syn::Attribute]) -> syn::Result<Option<String>> {
-    let mut table_name = None;
+/// The `#[dinoco(...)]` attributes of an `Entity` struct.
+#[derive(Default)]
+struct EntityAttributes {
+    table_name: Option<String>,
+    /// `#[dinoco(watch_changes)]`, written for `@@with_watch_changes`: the
+    /// model implements `DinocoWatch`.
+    watch_changes: bool,
+}
+
+fn parse_entity_attributes(attrs: &[syn::Attribute]) -> syn::Result<EntityAttributes> {
+    let mut attributes = EntityAttributes::default();
 
     for attr in attrs {
         if !attr.path().is_ident("dinoco") {
@@ -2355,7 +2402,11 @@ fn parse_table_name(attrs: &[syn::Attribute]) -> syn::Result<Option<String>> {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("table_name") {
                 let value = meta.value()?.parse::<LitStr>()?;
-                table_name = Some(value.value());
+                attributes.table_name = Some(value.value());
+                return Ok(());
+            }
+            if meta.path.is_ident("watch_changes") {
+                attributes.watch_changes = true;
                 return Ok(());
             }
 
@@ -2363,7 +2414,7 @@ fn parse_table_name(attrs: &[syn::Attribute]) -> syn::Result<Option<String>> {
         })?;
     }
 
-    Ok(table_name)
+    Ok(attributes)
 }
 
 fn parse_extend_model(attrs: &[syn::Attribute]) -> syn::Result<syn::Path> {

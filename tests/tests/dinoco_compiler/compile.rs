@@ -1257,3 +1257,117 @@ mod index_conditions {
         );
     }
 }
+
+fn watch_schema(config: &str, model_attributes: &str) -> String {
+    format!(
+        "config {{\n{config}\n}}\n\nmodel Account {{\n    id     String  @id\n    active Boolean\n{model_attributes}\n}}\n"
+    )
+}
+
+const POSTGRES_WATCH_CONFIG: &str = r#"
+    database = "postgresql"
+    database_url = env("DATABASE_URL")
+    replication_url = env("REPLICATION_DATABASE_URL")
+"#;
+
+#[test]
+fn compile_accepts_watch_changes_with_a_replication_url() {
+    for database in ["postgresql", "postgres", "mysql"] {
+        let config = POSTGRES_WATCH_CONFIG.replace("\"postgresql\"", &format!("\"{database}\""));
+        let schema = compile(&watch_schema(&config, "    @@with_watch_changes")).expect("watched model compiles");
+        let account = schema.models().next().expect("model");
+        assert!(account.watches_changes());
+    }
+
+    // `replication_url` alone, without watched models, is allowed too.
+    let schema = compile(&watch_schema(POSTGRES_WATCH_CONFIG, "")).expect("config compiles");
+    assert!(!schema.models().next().expect("model").watches_changes());
+}
+
+#[test]
+fn compile_rejects_watch_changes_without_a_replication_url() {
+    let config = r#"
+    database = "postgresql"
+    database_url = env("DATABASE_URL")
+"#;
+    let error = compile(&watch_schema(config, "    @@with_watch_changes")).expect_err("needs replication_url");
+    assert!(error.message.contains("config.replication_url"), "{}", error.message);
+}
+
+#[test]
+fn compile_rejects_malformed_watch_changes() {
+    let error = compile(&watch_schema(POSTGRES_WATCH_CONFIG, "    @@with_watch_changes(true)")).expect_err("arguments");
+    assert!(error.message.contains("takes no arguments"), "{}", error.message);
+
+    let error = compile(&watch_schema(POSTGRES_WATCH_CONFIG, "    @@with_watch_changes<active>")).expect_err("condition");
+    assert!(error.message.contains("takes no arguments"), "{}", error.message);
+
+    let error = compile(&watch_schema(POSTGRES_WATCH_CONFIG, "    @@with_watch_changes\n    @@with_watch_changes"))
+        .expect_err("twice");
+    assert!(error.message.contains("more than once"), "{}", error.message);
+}
+
+#[test]
+fn compile_rejects_replication_urls_that_are_not_env_values() {
+    let config = r#"
+    database = "postgresql"
+    database_url = env("DATABASE_URL")
+    replication_url = "postgres://replica@localhost/app"
+"#;
+    let error = compile(&watch_schema(config, "")).expect_err("literal url");
+    assert!(error.message.contains("replication_url` only accepts env"), "{}", error.message);
+
+    let config = r#"
+    database = "postgresql"
+    database_url = env("DATABASE_URL")
+    replication_url = env("")
+"#;
+    let error = compile(&watch_schema(config, "")).expect_err("empty env");
+    assert!(error.message.contains("cannot be empty"), "{}", error.message);
+}
+
+#[test]
+fn compile_rejects_watch_changes_on_sqlite_only_schemas() {
+    let config = r#"
+    database = "sqlite"
+    database_url = env("DATABASE_URL")
+"#;
+    let error = compile(&watch_schema(config, "    @@with_watch_changes")).expect_err("sqlite");
+    assert!(error.message.contains("requires PostgreSQL or MySQL"), "{}", error.message);
+
+    let config = r#"
+    database = "sqlite"
+    database_url = env("DATABASE_URL")
+    replication_url = env("REPLICATION_DATABASE_URL")
+"#;
+    let error = compile(&watch_schema(config, "")).expect_err("sqlite replication url");
+    assert!(error.message.contains("supported only for PostgreSQL and MySQL"), "{}", error.message);
+}
+
+#[test]
+fn compile_checks_watch_changes_per_workspace() {
+    // A SQLite workspace needs no replication URL; the PostgreSQL one does.
+    let workspaces = |prod_replication: &str| {
+        format!(
+            r#"
+    workspace {{
+        dev {{
+            database = "sqlite"
+            database_url = env("DEV_URL")
+        }}
+        prod {{
+            database = "postgresql"
+            database_url = env("PROD_URL")
+            {prod_replication}
+        }}
+    }}
+"#
+        )
+    };
+    let schema = compile(&watch_schema(&workspaces("replication_url = env(\"PROD_REPLICATION_URL\")"), "    @@with_watch_changes"))
+        .expect("mixed workspaces compile");
+    assert!(schema.models().next().expect("model").watches_changes());
+
+    let error = compile(&watch_schema(&workspaces(""), "    @@with_watch_changes")).expect_err("prod lacks it");
+    assert!(error.message.contains("config.workspace.prod.replication_url"), "{}", error.message);
+}

@@ -1010,3 +1010,58 @@ fn payments_fixture_models_match_codegen() {
         );
     }
 }
+
+#[test]
+fn codegen_marks_watched_models_and_reads_the_replication_url() {
+    let schema = dinoco_compiler::compile(
+        r#"
+        config {
+            database = "postgresql"
+            database_url = env("DATABASE_URL")
+            replication_url = env("REPLICATION_DATABASE_URL")
+        }
+
+        model Account {
+            id     String  @id
+            active Boolean
+
+            @@with_watch_changes
+        }
+
+        model Bank {
+            id String @id
+        }
+        "#,
+    )
+    .expect("schema");
+
+    let models = schema.models().map(|model| (model.name.clone(), dinoco_codegen::render_model_file(model, &schema)));
+    for (name, source) in models {
+        let watched = source.contains("#[dinoco(watch_changes)]");
+        assert_eq!(watched, name == "Account", "{name}:\n{source}");
+    }
+
+    let dinoco_mod = dinoco_codegen::render_dinoco_mod(&schema);
+    assert!(
+        dinoco_mod.contains(
+            "    Ok(match std::env::var(\"REPLICATION_DATABASE_URL\") {\n        Ok(url) => client.with_replication_url(url),\n        Err(_) => client,\n    })"
+        ),
+        "{dinoco_mod}"
+    );
+}
+
+#[test]
+fn codegen_leaves_the_client_alone_without_a_replication_url() {
+    let schema = dinoco_compiler::compile(
+        r#"
+        config {
+            database = "mysql"
+            database_url = env("DATABASE_URL")
+        }
+        "#,
+    )
+    .expect("schema");
+    let dinoco_mod = dinoco_codegen::render_dinoco_mod(&schema);
+    assert!(!dinoco_mod.contains("with_replication_url"), "{dinoco_mod}");
+    assert!(dinoco_mod.contains("Ok(client.with_read_replicas(read_replicas).with_logger(false))"));
+}

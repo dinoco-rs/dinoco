@@ -479,3 +479,23 @@ archived Boolean
     assert!(once.contains("@@uniques<!archived || plan == PRO && !(email == null)>([email, handle])"), "{once}");
     assert!(once.contains("@@indexes<archived>([plan])"), "{once}");
 }
+
+#[test]
+fn formatter_keeps_watch_changes_and_the_replication_url() {
+    let raw = r#"
+config {
+database = "postgresql"
+database_url = env("DATABASE_URL")
+replication_url = env("REPLICATION_DATABASE_URL")
+}
+
+model Account{
+id String @id
+@@with_watch_changes
+}
+"#;
+    let once = dinoco_formatter::format_from_raw(raw).expect("format once");
+    assert_eq!(once, dinoco_formatter::format_from_raw(&once).expect("format twice"));
+    assert!(once.contains("replication_url = env(\"REPLICATION_DATABASE_URL\")"), "{once}");
+    assert!(once.contains("    @@with_watch_changes\n}"), "{once}");
+}

@@ -5,6 +5,7 @@ use dinoco::Entity;
 #[derive(Debug, Clone, Entity, ::dinoco::serde::Serialize, ::dinoco::serde::Deserialize)]
 #[serde(crate = "::dinoco::serde")]
 #[dinoco(table_name = "pix")]
+#[dinoco(watch_changes)]
 pub struct Pix {
     #[dinoco(primary_key, auto_generate = uuid)]
     pub id: ::dinoco::Uuid,

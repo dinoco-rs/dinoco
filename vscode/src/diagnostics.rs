@@ -155,6 +155,7 @@ fn validate_config_entries(
         "connection",
         "database_url",
         "read_replicas",
+        "replication_url",
         "snowflake_node_id",
         "with_logger",
         "min_connection",
@@ -204,6 +205,13 @@ fn validate_config_entries(
                 DiagnosticSeverity::ERROR,
                 "dinoco.invalidImports",
                 "`imports` must be an array containing only non-empty schema file paths.",
+            )),
+            ("replication_url", ConfigValue::Env(name)) if !name.trim().is_empty() => {}
+            ("replication_url", _) => diagnostics.push(diagnostic(
+                range,
+                DiagnosticSeverity::ERROR,
+                "dinoco.invalidReplicationUrl",
+                "`replication_url` must use a non-empty env(\"...\") value.",
             )),
             ("snowflake_node_id", ConfigValue::Env(name)) if !name.trim().is_empty() => {}
             ("snowflake_node_id", _) => diagnostics.push(diagnostic(

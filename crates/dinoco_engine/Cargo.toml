@@ -20,8 +20,13 @@ postgres = [
 	"dep:tokio-postgres-rustls",
 	"dep:rustls",
 	"dep:webpki-roots",
+	"dep:postgres-protocol",
+	"dep:bytes",
 ]
 mysql = ["dep:mysql_async", "dep:mysql_common"]
+# `dinoco::watch`: change data capture from the PostgreSQL WAL (logical
+# replication) and the MySQL binlog.
+watch = ["tokio/net", "tokio/io-util", "tokio/time", "dep:futures-util", "mysql_async?/binlog"]
 
 [dependencies]
 tokio = { workspace = true, features = ["rt", "sync"] }
@@ -43,6 +48,10 @@ tokio-postgres = { version = "0.7", optional = true, features = [
 	"with-serde_json-1",
 ] }
 tokio-postgres-rustls = { version = "0.14", optional = true }
+# The replication protocol `dinoco::watch` speaks, which `tokio-postgres` does
+# not; both are already dependencies of `tokio-postgres`.
+postgres-protocol = { version = "0.6", optional = true }
+bytes = { version = "1", optional = true }
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = { version = "1.0", optional = true }
 mysql_async = { version = "0.37.1", optional = true, features = ["chrono"] }

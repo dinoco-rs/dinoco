@@ -11,10 +11,13 @@ readme.workspace = true
 keywords = ["orm", "database", "sql", "migrations", "rust"]
 
 [features]
-default = ["sqlite", "postgres", "mysql", "cli"]
+default = ["sqlite", "postgres", "mysql", "watch", "cli"]
 sqlite = ["dinoco_engine/sqlite"]
 postgres = ["dinoco_engine/postgres"]
 mysql = ["dinoco_engine/mysql"]
+# `dinoco::watch`: streams the changes of `@@with_watch_changes` models from
+# the PostgreSQL WAL or the MySQL binlog.
+watch = ["dinoco_engine/watch"]
 # The `dinoco` command line tool (`cargo install dinoco`), `TestAmbient` and
 # `dinoco::codegen`. The tool works with every database, so it enables all of
 # them.

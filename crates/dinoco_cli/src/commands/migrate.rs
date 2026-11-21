@@ -127,6 +127,7 @@ pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
             let latest = server_history.applied.last().expect("legacy history is not empty");
             db.record_server_schema_snapshot(latest, &current).await?;
             persist_legacy_checksums(&db, history.as_ref(), Some(server_history)).await?;
+            crate::watch::sync(&db, &schema, &config).await?;
             crate::runner::generate_models(&schema, workspace, &source)?;
             ui::success("Legacy migration history adopted with a canonical schema snapshot.");
             ui::success("Rust models generated at dinoco/models/");
@@ -225,6 +226,7 @@ pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
         }
         persist_legacy_checksums(&db, history.as_ref(), server_history.as_ref()).await?;
         ui::info("No schema changes were found.");
+        crate::watch::sync(&db, &schema, &config).await?;
         crate::runner::generate_models(&schema, workspace, &source)?;
         ui::success("Rust models generated at dinoco/models/");
         return Ok(());
@@ -245,6 +247,7 @@ pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
                 .reason("The repair failed and all changes were rolled back.")
         })?;
         ensure_live_schema_matches(&db, &desired).await?;
+        crate::watch::sync(&db, &schema, &config).await?;
         crate::runner::generate_models(&schema, workspace, &source)?;
         ui::success("Schema drift repaired; no new migration was needed because the Dinoco schema did not change.");
         ui::success("Rust models generated at dinoco/models/");
@@ -359,6 +362,7 @@ pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
     if !db.is_sqlite() {
         db.record_server_schema_snapshot(&migration_name, &desired).await?;
     }
+    crate::watch::sync(&db, &schema, &config).await?;
     crate::runner::generate_models(&schema, workspace, &source)?;
 
     ui::success(format!("Migration generated and applied: {}", migration_dir.display()));
@@ -1204,6 +1208,7 @@ pub async fn run(workspace: Option<String>) -> anyhow::Result<()> {
     } else {
         ui::success(format!("Applied {}.", ui::plural(applied_count, "migration", "migrations")));
     }
+    crate::watch::sync(&db, &schema, &config).await?;
 
     Ok(())
 }

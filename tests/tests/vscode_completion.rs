@@ -23,7 +23,7 @@ fn schema_completion_indexes_and_resolves_model_attributes() {
     let CompletionResponse::Array(items) = complete(source, &index, Position::new(4, 6)) else {
         panic!("completion should return an item array");
     };
-    for label in ["@@ids", "@@uniques", "@@indexes", "@@fulltexts", "@@table_name"] {
+    for label in ["@@ids", "@@uniques", "@@indexes", "@@fulltexts", "@@table_name", "@@with_watch_changes"] {
         assert!(items.iter().any(|item| item.label == label), "missing {label}");
     }
 
@@ -73,7 +73,7 @@ fn config_completion_exposes_logger_and_postgres_pool_settings() {
         panic!("config completion should return an item array");
     };
 
-    for label in ["with_logger", "min_connection", "max_connection"] {
+    for label in ["with_logger", "min_connection", "max_connection", "replication_url"] {
         assert!(items.iter().any(|item| item.label == label), "missing {label}");
     }
 }

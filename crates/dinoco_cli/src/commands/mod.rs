@@ -1,6 +1,7 @@
 pub mod init;
 pub mod migrate;
 pub mod models;
+pub mod reset;
 mod review;
 pub mod seed;
 

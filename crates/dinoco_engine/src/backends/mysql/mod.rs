@@ -4,7 +4,12 @@ use anyhow::{Context, anyhow};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Opts, OptsBuilder, Pool, TxOpts, Value};
 
+#[cfg(feature = "watch")]
+mod binlog;
 mod compiler;
+
+#[cfg(feature = "watch")]
+pub use binlog::MysqlChangeStream;
 
 use super::Decode;
 use super::sql::{self, Dialect};

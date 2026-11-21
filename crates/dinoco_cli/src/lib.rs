@@ -6,6 +6,7 @@ pub mod runner;
 pub mod schema;
 pub mod sql;
 pub mod ui;
+pub mod watch;
 
 use std::process::ExitCode;
 
@@ -54,6 +55,18 @@ enum Commands {
     /// insert the rows every environment needs
     #[command(after_help = "Examples:\n  dinoco seed\n  dinoco seed --workspace production")]
     Seed(WorkspaceArgs),
+
+    /// Manage the database itself
+    #[command(subcommand)]
+    Db(DbCommands),
+}
+
+#[derive(Subcommand)]
+enum DbCommands {
+    /// Delete every table and enum of the database, after confirming twice:
+    /// a yes/no question, then a random 8-digit code to type back
+    #[command(after_help = "Examples:\n  dinoco db reset\n  dinoco db reset --workspace dev")]
+    Reset(WorkspaceArgs),
 }
 
 #[derive(Args)]
@@ -238,6 +251,7 @@ pub async fn run() -> anyhow::Result<()> {
             commands::models::generate_with(args.workspace.workspace, args.schema.schema_from).await?
         }
         Commands::Seed(args) => commands::seed::run(args.workspace).await?,
+        Commands::Db(DbCommands::Reset(args)) => commands::reset::run(args.workspace).await?,
     }
 
     Ok(())

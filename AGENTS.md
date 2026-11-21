@@ -17,21 +17,27 @@ Dinoco is a schema-driven Rust ORM for SQLite, PostgreSQL and MySQL. A `.dinoco`
 │   │       ├── relation.rs Include loaders (HasMany / BelongsTo), per-parent take/skip
 │   │       ├── count.rs, insert.rs, update.rs, read.rs, projection.rs, order_by.rs
 │   │       ├── transaction.rs, hooks.rs, error.rs, testing.rs (TestAmbient)
+│   │       ├── watch.rs    `watch::<M>()`: change data capture builder (`WatchEvent`, `WatchError`)
 │   │       └── main.rs     `dinoco` binary, forwards to dinoco_cli
 │   ├── dinoco_engine/      Query model and execution
 │   │   └── src/
 │   │       ├── query.rs    FindQuery, FindWhere, RelationMatch, WhereComplex, ...
 │   │       ├── value.rs    DinocoValue
 │   │       ├── decode.rs, pluck.rs, traits.rs, transaction.rs, hooks.rs, error.rs
+│   │       ├── watch.rs    `DinocoWatch`, `WatchedChange`, publication names (feature `watch`)
 │   │       └── backends/   sql.rs (shared single-pass SQL writer, `SqlWriter`) and one module per
-│   │                       dialect: sqlite/, postgres/, mysql/ (adapter + migration compiler)
+│   │                       dialect: sqlite/, postgres/, mysql/ (adapter + migration compiler);
+│   │                       postgres/replication.rs (logical replication client, pgoutput) and
+│   │                       mysql/binlog.rs (binlog reader) back `dinoco::watch`
 │   ├── dinoco_derives/     Proc macros: Entity, EntityExtend, Extend, DinocoEnum
 │   ├── dinoco_compiler/    `.dinoco` schema parser (parser.rs -> ast.rs) and resolver/validation
 │   ├── dinoco_codegen/     Rust model generation from a compiled schema, transforms
 │   ├── dinoco_formatter/   Canonical formatter for `.dinoco` files
-│   └── dinoco_cli/         `dinoco` CLI: commands/ (init, migrate, models, seed, review), db.rs (migration
-│                           state), ui.rs, prompt.rs, error.rs, runner.rs (builds dinoco/.runner/ to run
-│                           the project's transform.rs; runs the seed through the app crate's tests)
+│   └── dinoco_cli/         `dinoco` CLI: commands/ (init, migrate, models, seed, reset, review), db.rs
+│                           (migration state, `db reset`), watch.rs (syncs the `@@with_watch_changes`
+│                           setup after migrations), ui.rs, prompt.rs, error.rs, runner.rs (builds
+│                           dinoco/.runner/ to run the project's transform.rs; runs the seed through the
+│                           app crate's tests)
 ├── vscode/                 Language server in Rust (server, completion, diagnostics, document,
 │                           workspace) + TypeScript client (src/extension.ts); prebuilt binaries in bin/
 ├── tests/                  `dinoco_tests` crate: integration suites for every crate (see Tests)
@@ -145,7 +151,7 @@ cd ../docs && yarn validate && yarn anchors
 
 ## Conventions
 
-- Rust edition 2024, MSRV 1.95, both in `[workspace.package]` and inherited by every crate. Dependencies used by more than one member are declared once in `[workspace.dependencies]` and pulled with `{ workspace = true }` (adding `features`/`optional` as needed); `dinoco_engine` is declared without default features, so members list the databases they need. Default features of `dinoco`/`dinoco_engine` are `sqlite`, `postgres`, `mysql` and `cli`. Backend-specific code is gated by those features.
+- Rust edition 2024, MSRV 1.95, both in `[workspace.package]` and inherited by every crate. Dependencies used by more than one member are declared once in `[workspace.dependencies]` and pulled with `{ workspace = true }` (adding `features`/`optional` as needed); `dinoco_engine` is declared without default features, so members list the databases they need. Default features of `dinoco` are `sqlite`, `postgres`, `mysql`, `watch` and `cli`; `dinoco_engine`'s are the three databases, and `watch` there adds the change streams (and `mysql_async`'s binlog support). Backend-specific code is gated by those features.
 - Code, comments, doc comments and CLI output are in English. Docs are bilingual (`en-us` and `pt-br`).
 - Match the surrounding code: naming, comment density, and doc comments on public API.
 - Using `where_complex` on a builder discards every plain `where_` on that builder. This is documented behavior and must be kept.

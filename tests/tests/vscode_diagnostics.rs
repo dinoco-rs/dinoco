@@ -301,3 +301,38 @@ model Profile {
         "{diagnostics:#?}"
     );
 }
+
+#[test]
+fn accepts_watched_models_with_a_replication_url() {
+    let source = r#"config {
+            database = "postgresql"
+            database_url = env("DATABASE_URL")
+            replication_url = env("REPLICATION_DATABASE_URL")
+        }
+        model Account {
+            id String @id
+            @@with_watch_changes
+        }
+        "#;
+    let diagnostics = analyze(source, &DocumentIndex::new(source));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+}
+
+#[test]
+fn reports_watched_models_without_a_replication_url() {
+    let source = r#"config {
+            database = "postgresql"
+            database_url = env("DATABASE_URL")
+            replication_url = "postgres://literal"
+        }
+        model Account {
+            id String @id
+            @@with_watch_changes
+        }
+        "#;
+    let diagnostics = analyze(source, &DocumentIndex::new(source));
+    assert!(
+        diagnostics.iter().any(|item| item.code == Some(NumberOrString::String("dinoco.invalidReplicationUrl".into()))),
+        "{diagnostics:#?}"
+    );
+}

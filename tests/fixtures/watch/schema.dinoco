@@ -1,0 +1,26 @@
+config {
+    database = "sqlite"
+    database_url = env("DATABASE_URL")
+}
+
+enum WtStatus {
+    Active
+    Blocked
+}
+
+// SQLite has no change log, so this schema cannot declare
+// @@with_watch_changes; the test model is marked `watch_changes` by hand.
+model WtAccount {
+    id        String    @id
+    email     String
+    active    Boolean
+    balance   Float
+    visits    Integer
+    status    WtStatus
+    bio       String?
+    profile   Json?
+    joined_at DateTime
+    closed_at DateTime?
+
+    @@table_name("wt_account")
+}

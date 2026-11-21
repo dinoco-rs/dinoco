@@ -146,6 +146,7 @@ pub(crate) fn validate_schema(schema: &Schema) -> CompileResult<()> {
     validate_relation_pairs(schema)?;
     validate_primary_keys(schema)?;
     validate_updated_at(schema)?;
+    validate_watch_changes(schema)?;
 
     let mut snowflake_origin = None;
 
@@ -647,7 +648,7 @@ fn validate_condition(
 
 fn validate_model_attributes(schema: &Schema) -> CompileResult<()> {
     for model in schema.models() {
-        let known = ["ids", "uniques", "indexes", "fulltexts", "table_name"];
+        let known = ["ids", "uniques", "indexes", "fulltexts", "table_name", "with_watch_changes"];
         for attribute in &model.attributes {
             if !known.contains(&attribute.name.as_str()) {
                 return source_error(
@@ -672,6 +673,23 @@ fn validate_model_attributes(schema: &Schema) -> CompileResult<()> {
                 &table_names[1].origin,
             )
             .with_related("first declaration is here", &table_names[0].origin));
+        }
+
+        let watches = model.attributes("with_watch_changes").collect::<Vec<_>>();
+        if watches.len() > 1 {
+            return Err(CompileError::at(
+                format!("Model `{}` declares @@with_watch_changes more than once", model.name),
+                &watches[1].origin,
+            )
+            .with_related("first declaration is here", &watches[0].origin));
+        }
+        if let Some(watch) = watches.first()
+            && (!watch.arguments.is_empty() || watch.condition.is_some())
+        {
+            return source_error(
+                &watch.origin,
+                format!("@@with_watch_changes on model `{}` takes no arguments", model.name),
+            );
         }
 
         if let Some(table_name) = model.attribute("table_name") {
@@ -880,6 +898,56 @@ fn validate_updated_at(schema: &Schema) -> CompileResult<()> {
     Ok(())
 }
 
+/// `@@with_watch_changes` streams a model's changes from the database log
+/// (the PostgreSQL WAL or the MySQL binlog) through a dedicated replication
+/// user, so every PostgreSQL and MySQL scope must say where that user
+/// connects. SQLite scopes have no such log; models are still compiled for
+/// them, and watching fails at runtime there.
+fn validate_watch_changes(schema: &Schema) -> CompileResult<()> {
+    let Some(watch) = schema.models().find_map(|model| model.attribute("with_watch_changes")) else {
+        return Ok(());
+    };
+
+    let scopes = schema.config().into_iter().flat_map(config_entry_scopes).collect::<Vec<_>>();
+    if scopes.is_empty() {
+        return Err(CompileError::at(
+            "@@with_watch_changes requires a config block with a PostgreSQL or MySQL database and \
+             replication_url = env(\"...\")",
+            &watch.origin,
+        ));
+    }
+
+    let mut supported = false;
+    for (scope, entries) in scopes {
+        let database = entries.iter().find(|entry| entry.key == "database").and_then(|entry| match &entry.value {
+            ConfigValue::String(value) | ConfigValue::Ident(value) => Some(value.as_str()),
+            _ => None,
+        });
+        if matches!(database, Some("sqlite") | None) {
+            continue;
+        }
+        supported = true;
+        if !entries.iter().any(|entry| entry.key == "replication_url" && matches!(entry.value, ConfigValue::Env(_))) {
+            return Err(CompileError::at(
+                format!(
+                    "@@with_watch_changes requires {scope}.replication_url = env(\"...\"): the URL of the replication \
+                     user that streams the changes"
+                ),
+                &watch.origin,
+            ));
+        }
+    }
+
+    if !supported {
+        return Err(CompileError::at(
+            "@@with_watch_changes requires PostgreSQL or MySQL; SQLite has no change log to stream",
+            &watch.origin,
+        ));
+    }
+
+    Ok(())
+}
+
 fn validate_config_values(schema: &Schema) -> CompileResult<()> {
     for config in schema.items.iter().filter_map(|item| match item {
         SchemaItem::Config(config) => Some(config),
@@ -929,6 +997,13 @@ fn validate_config_scope(scope: &str, entries: &[ConfigEntry]) -> CompileResult<
             ("snowflake_node_id", _) => {
                 return schema_error(format!("`{scope}.snowflake_node_id` only accepts env(...)"));
             }
+            ("replication_url", ConfigValue::Env(name)) if !name.trim().is_empty() => {}
+            ("replication_url", ConfigValue::Env(_)) => {
+                return schema_error(format!("`{scope}.replication_url` env name cannot be empty"));
+            }
+            ("replication_url", _) => {
+                return schema_error(format!("`{scope}.replication_url` only accepts env(\"REPLICATION_DATABASE_URL\")"));
+            }
             ("with_logger", ConfigValue::Boolean(_)) => {}
             ("with_logger", _) => {
                 return schema_error(format!("`{scope}.with_logger` must be `true` or `false`"));
@@ -968,6 +1043,12 @@ fn validate_config_scope(scope: &str, entries: &[ConfigEntry]) -> CompileResult<
 
     if !entries.iter().any(|entry| entry.key == "database_url") {
         return schema_error(format!("`{scope}.database_url = env(\"DATABASE_URL\")` is required"));
+    }
+
+    if database == "sqlite" && entries.iter().any(|entry| entry.key == "replication_url") {
+        return schema_error(format!(
+            "`{scope}.replication_url` is supported only for PostgreSQL and MySQL; SQLite cannot stream its changes"
+        ));
     }
 
     let connection = entries.iter().find(|entry| entry.key == "connection");

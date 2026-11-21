@@ -41,6 +41,7 @@ Be part of this journey, help accelerate the development of the best ORM for Rus
 - **Type-safe:** Queries validated at compile time.
 - **DinocoClient:** Built-in tools for automatic generation.
 - **Migrations:** Practical version control for your database schema.
+- **Watch changes:** Stream inserts, updates and deletes from the PostgreSQL WAL or the MySQL binlog.
 - **Performance:** Built in Rust to be fast and memory-efficient.
 
 ## 📦 Installation
@@ -49,7 +50,7 @@ Add Dinoco to your `Cargo.toml` dependencies:
 
 ```toml
 [dependencies]
-dinoco = "2.2.5"
+dinoco = "2.2.6"
 ```
 
 Dinoco requires Rust 1.95 or newer.
@@ -67,7 +68,7 @@ database can turn the others off to skip compiling their drivers:
 
 ```toml
 [dependencies]
-dinoco = { version = "2.2.5", default-features = false, features = ["postgres"] }
+dinoco = { version = "2.2.6", default-features = false, features = ["postgres"] }
 ```
 
 | Feature | Enables |
@@ -75,6 +76,7 @@ dinoco = { version = "2.2.5", default-features = false, features = ["postgres"] 
 | `sqlite` | The SQLite adapter (bundled SQLite through `rusqlite`). |
 | `postgres` | The PostgreSQL and PgBouncer adapters (`tokio-postgres`). |
 | `mysql` | The MySQL adapter (`mysql_async`). |
+| `watch` | `dinoco::watch`: streams model changes from the PostgreSQL WAL and the MySQL binlog. |
 | `cli` | The `dinoco` command line tool, `TestAmbient` and `dinoco::codegen`. Enables every database. |
 
 Without `cli`, `TestAmbient::create` returns an error instead of building the

@@ -259,7 +259,7 @@ fn config_completions(prefix: &str) -> Vec<CompletionItem> {
                 value("direct", CompletionItemKind::ENUM_MEMBER, "Direct PostgreSQL pool", "\"direct\""),
                 value("pgbouncer", CompletionItemKind::ENUM_MEMBER, "PgBouncer-compatible connection", "\"pgbouncer\""),
             ],
-            "database_url" | "snowflake_node_id" => vec![snippet(
+            "database_url" | "replication_url" | "snowflake_node_id" => vec![snippet(
                 "env(...) ",
                 CompletionItemKind::FUNCTION,
                 "Read from the environment",
@@ -317,6 +317,12 @@ fn config_completions(prefix: &str) -> Vec<CompletionItem> {
             "database_url = env(\"${1:DATABASE_URL}\")",
         ),
         snippet("read_replicas", CompletionItemKind::PROPERTY, "Read replica URLs", "read_replicas = [${1}]"),
+        snippet(
+            "replication_url",
+            CompletionItemKind::PROPERTY,
+            "Replication user URL for dinoco::watch",
+            "replication_url = env(\"${1:REPLICATION_DATABASE_URL}\")",
+        ),
         snippet(
             "imports",
             CompletionItemKind::PROPERTY,
@@ -429,6 +435,12 @@ fn model_attribute_completions() -> Vec<CompletionItem> {
             CompletionItemKind::FUNCTION,
             "Mapped database table name",
             "table_name(\"${1:table_name}\")",
+        ),
+        snippet(
+            "@@with_watch_changes",
+            CompletionItemKind::FUNCTION,
+            "Stream this model's changes with dinoco::watch",
+            "with_watch_changes",
         ),
     ]
 }
