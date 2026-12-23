@@ -6,85 +6,68 @@ use std::time::SystemTime;
 
 use crate::document::{BlockInfo, BlockKind, DocumentIndex, ResolvedSymbol};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportSpec {
-    pub symbols: Vec<String>,
-    pub path: String,
-}
-
+/// One `.dinoco` file of a project: `schema.dinoco`, or a file of a
+/// database's `models_folder`.
 #[derive(Debug)]
 pub struct SchemaFile {
     pub source: String,
     pub index: DocumentIndex,
-    imports: Vec<ImportSpec>,
 }
 
 impl SchemaFile {
     pub fn new(source: String) -> Self {
         let index = DocumentIndex::new(&source);
-        let imports = extract_imports(&source);
-        Self { source, index, imports }
-    }
-
-    pub fn imports(&self) -> &[ImportSpec] {
-        &self.imports
+        Self { source, index }
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct ImportEdge {
-    pub import: ImportSpec,
-    pub target: PathBuf,
-}
-
+/// The files of a project and what each one sees. Every `.dinoco` file of a
+/// `models_folder` shares one scope with the other files of that folder, as
+/// the compiler reads them; `schema.dinoco` declares databases only.
 #[derive(Debug, Default)]
-pub struct ImportGraph {
+pub struct SchemaGraph {
     pub files: HashMap<PathBuf, Arc<SchemaFile>>,
-    pub edges: HashMap<PathBuf, Vec<ImportEdge>>,
+    /// For each file, the other files of its models folder.
+    pub edges: HashMap<PathBuf, Vec<PathBuf>>,
 }
 
-impl ImportGraph {
+impl SchemaGraph {
+    /// `file` and the other files of its folder: where its types can be
+    /// referenced and renamed.
+    pub fn scope<'a>(&'a self, file: &'a Path) -> Vec<&'a Path> {
+        std::iter::once(file).chain(self.edges.get(file).into_iter().flatten().map(PathBuf::as_path)).collect()
+    }
+
+    /// The models and enums `file` sees from the other files of its folder.
     pub fn visible_declarations(&self, file: &Path) -> Vec<BlockInfo> {
         self.edges
             .get(file)
             .into_iter()
             .flatten()
-            .filter_map(|edge| self.files.get(&edge.target).map(|target| (edge, target)))
-            .flat_map(|(edge, target)| {
-                target.index.blocks.iter().filter_map(move |block| {
-                    let name = block.name.as_ref()?;
-                    if !matches!(block.kind, BlockKind::Model | BlockKind::Enum) {
-                        return None;
-                    }
-                    if edge.import.symbols.is_empty() || edge.import.symbols.contains(&name.name) {
-                        Some(block.clone())
-                    } else {
-                        None
-                    }
-                })
+            .filter_map(|target| self.files.get(target))
+            .flat_map(|target| {
+                target
+                    .index
+                    .blocks
+                    .iter()
+                    .filter(|block| block.name.is_some() && matches!(block.kind, BlockKind::Model | BlockKind::Enum))
+                    .cloned()
             })
             .collect()
     }
 
     pub fn declaration(&self, file: &Path, name: &str) -> Option<(PathBuf, &BlockInfo)> {
-        if let Some(local) = self.files.get(file).and_then(|item| {
-            item.index.blocks.iter().find(|block| block.name.as_ref().is_some_and(|item| item.name == name))
-        }) {
+        let declares = |block: &&BlockInfo| {
+            matches!(block.kind, BlockKind::Model | BlockKind::Enum)
+                && block.name.as_ref().is_some_and(|item| item.name == name)
+        };
+        if let Some(local) = self.files.get(file).and_then(|item| item.index.blocks.iter().find(declares)) {
             return Some((file.to_path_buf(), local));
         }
-
-        for edge in self.edges.get(file)? {
-            if !edge.import.symbols.is_empty() && !edge.import.symbols.iter().any(|symbol| symbol == name) {
-                continue;
-            }
-            let target = self.files.get(&edge.target)?;
-            if let Some(block) =
-                target.index.blocks.iter().find(|block| block.name.as_ref().is_some_and(|item| item.name == name))
-            {
-                return Some((edge.target.clone(), block));
-            }
-        }
-        None
+        self.edges.get(file)?.iter().find_map(|target| {
+            let block = self.files.get(target)?.index.blocks.iter().find(declares)?;
+            Some((target.clone(), block))
+        })
     }
 
     pub fn definition(
@@ -125,53 +108,54 @@ pub struct WorkspaceCache {
 }
 
 impl WorkspaceCache {
-    pub fn load_graph(&mut self, entry: &Path, overlays: &HashMap<PathBuf, Arc<SchemaFile>>) -> ImportGraph {
+    /// The project of `entry`: the `schema.dinoco` above it and every file of
+    /// its databases' models folders. A file outside any project is alone.
+    pub fn load_graph(&mut self, entry: &Path, overlays: &HashMap<PathBuf, Arc<SchemaFile>>) -> SchemaGraph {
         self.generation = self.generation.wrapping_add(1);
         let Some(entry) = canonical_path(entry) else {
-            return ImportGraph::default();
+            return SchemaGraph::default();
         };
-        let mut graph = ImportGraph::default();
-        let mut pending = vec![entry.clone()];
-        let mut visited = HashSet::new();
-
-        while let Some(path) = pending.pop() {
-            if !visited.insert(path.clone()) {
-                continue;
+        let mut graph = SchemaGraph::default();
+        let Some(root) = project_root(&entry) else {
+            if let Some(file) = self.load(&entry, overlays) {
+                graph.files.insert(entry, file);
             }
-            let Some(file) = overlays.get(&path).cloned().or_else(|| self.load_disk_file(&path)) else {
-                continue;
-            };
-            let mut edges = Vec::new();
-            for import in file.imports() {
-                let Some(target) = resolve_import_path(&path, &import.path) else {
-                    continue;
-                };
-                edges.push(ImportEdge { import: import.clone(), target: target.clone() });
-                if !visited.contains(&target) {
-                    pending.push(target);
-                }
-            }
-            graph.files.insert(path.clone(), file);
-            graph.edges.insert(path, edges);
-        }
+            return graph;
+        };
+        let Some(schema) = self.load(&root, overlays) else {
+            return graph;
+        };
 
-        if entry.file_name().and_then(|name| name.to_str()) == Some("schema.dinoco") {
-            self.known_roots.insert(entry, visited);
+        let directory = root.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut visited = HashSet::from([root.clone()]);
+        for folder in models_folders(&schema.source, &directory) {
+            let files = dinoco_files(&folder)
+                .into_iter()
+                .filter(|path| path != &root)
+                .filter_map(|path| Some((path.clone(), self.load(&path, overlays)?)))
+                .collect::<Vec<_>>();
+            for (path, file) in &files {
+                let others = files.iter().map(|(other, _)| other).filter(|other| *other != path).cloned();
+                graph.edges.entry(path.clone()).or_default().extend(others);
+                graph.files.insert(path.clone(), file.clone());
+                visited.insert(path.clone());
+            }
         }
+        // A file the user opened outside every models folder still counts.
+        if !graph.files.contains_key(&entry)
+            && let Some(file) = self.load(&entry, overlays)
+        {
+            graph.files.insert(entry.clone(), file);
+            visited.insert(entry);
+        }
+        graph.files.insert(root.clone(), schema);
+        self.known_roots.insert(root, visited);
         self.prune_stale_entries();
         graph
     }
 
-    pub fn load_import_target(
-        &mut self,
-        current: &Path,
-        import_path: &str,
-        overlays: &HashMap<PathBuf, Arc<SchemaFile>>,
-    ) -> Option<(PathBuf, Arc<SchemaFile>)> {
-        let current = canonical_path(current)?;
-        let target = resolve_import_path(&current, import_path)?;
-        let file = overlays.get(&target).cloned().or_else(|| self.load_disk_file(&target))?;
-        Some((target, file))
+    fn load(&mut self, path: &Path, overlays: &HashMap<PathBuf, Arc<SchemaFile>>) -> Option<Arc<SchemaFile>> {
+        overlays.get(path).cloned().or_else(|| self.load_disk_file(path))
     }
 
     pub fn known_root_for(&self, file: &Path) -> Option<PathBuf> {
@@ -226,85 +210,57 @@ impl WorkspaceCache {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportPathSuggestion {
-    pub path: String,
-    pub directory: bool,
-}
-
-pub fn import_path_suggestions(current: &Path, fragment: &str) -> Vec<ImportPathSuggestion> {
-    let parent = current.parent().unwrap_or_else(|| Path::new("."));
-    let fragment = fragment.replace('\\', "/");
-    let (typed_directory, name_fragment) = fragment.rsplit_once('/').map_or(("", fragment.as_str()), |parts| parts);
-    let display_directory = if typed_directory.is_empty() { "./".to_string() } else { format!("{typed_directory}/") };
-    let disk_directory = if typed_directory.is_empty() { parent.to_path_buf() } else { parent.join(typed_directory) };
-    let current = canonical_path(current);
-    let mut suggestions = fs::read_dir(disk_directory)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let file_type = entry.file_type().ok()?;
-            let name = entry.file_name().into_string().ok()?;
-            if name.starts_with('.') || !name.starts_with(name_fragment) {
-                return None;
-            }
-            if file_type.is_dir() {
-                return Some(ImportPathSuggestion { path: format!("{display_directory}{name}/"), directory: true });
-            }
-            if entry.path().extension().and_then(|extension| extension.to_str()) != Some("dinoco")
-                || canonical_path(&entry.path()) == current
-            {
-                return None;
-            }
-            Some(ImportPathSuggestion { path: format!("{display_directory}{name}"), directory: false })
-        })
-        .collect::<Vec<_>>();
-    suggestions.sort_by_key(|item| (!item.directory, item.path.clone()));
-    suggestions
-}
-
 pub fn canonical_path(path: &Path) -> Option<PathBuf> {
     fs::canonicalize(path).ok()
 }
 
-pub fn resolve_import_path(current: &Path, import_path: &str) -> Option<PathBuf> {
-    if import_path.trim().is_empty()
-        || Path::new(import_path).is_absolute()
-        || Path::new(import_path).extension().and_then(|extension| extension.to_str()) != Some("dinoco")
-    {
-        return None;
+/// The `schema.dinoco` of the project `file` belongs to: itself, or the
+/// nearest one above it.
+pub fn project_root(file: &Path) -> Option<PathBuf> {
+    if file.file_name().and_then(|name| name.to_str()) == Some(dinoco_compiler::SCHEMA_FILE) {
+        return canonical_path(file);
     }
-    canonical_path(&current.parent().unwrap_or_else(|| Path::new(".")).join(import_path))
+    file.parent()?
+        .ancestors()
+        .map(|directory| directory.join(dinoco_compiler::SCHEMA_FILE))
+        .find(|candidate| candidate.is_file())
+        .and_then(|candidate| canonical_path(&candidate))
 }
 
-fn extract_imports(source: &str) -> Vec<ImportSpec> {
-    if let Ok(schema) = dinoco_compiler::parse(source) {
-        let mut imports = schema
-            .imports()
-            .map(|import| ImportSpec { symbols: import.symbols.clone(), path: import.path.clone() })
-            .collect::<Vec<_>>();
-        imports.extend(
-            schema.config_imports().map(|import| ImportSpec { symbols: Vec::new(), path: import.path.clone() }),
-        );
-        return imports;
-    }
-
-    source.lines().filter_map(extract_named_import).collect()
-}
-
-fn extract_named_import(line: &str) -> Option<ImportSpec> {
-    let line = line.split(['#']).next()?.trim();
-    let rest = line.strip_prefix("import")?.trim_start();
-    let rest = rest.strip_prefix('{')?;
-    let close = rest.find('}')?;
-    let symbols = rest[..close]
-        .split(',')
-        .map(str::trim)
-        .filter(|symbol| !symbol.is_empty())
-        .map(str::to_string)
+/// The `models_folder` of every database `schema` declares, under
+/// `directory`, that exists. Read leniently, so a schema being edited keeps
+/// its folders.
+fn models_folders(schema: &str, directory: &Path) -> Vec<PathBuf> {
+    let Ok(parsed) = dinoco_compiler::parse(schema) else {
+        return Vec::new();
+    };
+    let mut folders = parsed
+        .databases()
+        .filter_map(|database| database.models_folder())
+        .filter_map(|folder| canonical_path(&directory.join(folder)))
+        .filter(|folder| folder.is_dir())
         .collect::<Vec<_>>();
-    let from = rest[close + 1..].trim_start().strip_prefix("from")?.trim_start();
-    let path = from.strip_prefix('"')?.split('"').next()?.to_string();
-    Some(ImportSpec { symbols, path })
+    folders.sort();
+    folders.dedup();
+    folders
+}
+
+/// Every `.dinoco` file under `folder`, as the compiler reads a models folder.
+fn dinoco_files(folder: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().and_then(|extension| extension.to_str()) == Some("dinoco")
+                && let Some(path) = canonical_path(&path)
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
 }

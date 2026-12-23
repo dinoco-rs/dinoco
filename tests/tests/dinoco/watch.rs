@@ -17,14 +17,15 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dinoco::DinocoClient;
 use dinoco::chrono::{DateTime, TimeZone, Utc};
 use dinoco::{
     DinocoEnum, Entity, TestAmbient, WatchError, WatchEvent, delete, delete_many, insert_into, insert_many,
     transaction, update, update_many, watch,
 };
 use dinoco_engine::{
-    Backend, CreateEnumMigration, DinocoAdapter, DinocoClient, DinocoSqlCompiler, DropEnumMigration,
-    MigrationColumnType, MySqlAdapter, PostgresAdapter,
+    Backend, CreateEnumMigration, DinocoAdapter, DinocoSqlCompiler, DropEnumMigration, MigrationColumnType,
+    MySqlAdapter, PostgresAdapter,
 };
 use dinoco_tests::{column, create_table, drop_table, nullable, primary};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -561,7 +562,7 @@ async fn the_watch_future_can_be_spawned() {
 }
 
 async fn raw(client: &DinocoClient, sql: &str) -> anyhow::Result<()> {
-    match &client.backend {
+    match client.databases()[0].backend() {
         Backend::Postgres(adapter) => adapter.execute(sql, &[]).await?,
         Backend::Mysql(adapter) => adapter.execute(sql, &[]).await?,
         _ => anyhow::bail!("raw SQL runs on PostgreSQL and MySQL only"),

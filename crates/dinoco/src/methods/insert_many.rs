@@ -6,7 +6,7 @@ use futures_util::TryFutureExt;
 
 use crate::{
     ConflictMode, ConflictTarget, CreateError, DinocoInsertable, Field, InsertPayload, IntoConflictSets,
-    MutationExecutor, NoConflict, OnConflict, OnConflictUpdate, conflict_sets, execute_insert_on_conflict,
+    MutationExecutor, NoConflict, OnConflict, OnConflictUpdate, Route, conflict_sets, execute_insert_on_conflict,
     execute_insert_or_existing, execute_insert_owned, execute_insert_owned_returning,
     execute_insert_owned_returning_field, execute_insert_payloads, execute_insert_payloads_returning, reload_inserted,
     reload_inserted_field, single_field,
@@ -18,12 +18,14 @@ use crate::{
 pub struct InsertMany<M, V = M, K = NoConflict> {
     items: Vec<V>,
     conflict: K,
+    fallback: bool,
     marker: PhantomData<M>,
 }
 
 pub struct InsertManyReturning<M, V = M, S = M, K = NoConflict> {
     items: Vec<V>,
     conflict: K,
+    fallback: bool,
     marker: PhantomData<fn() -> (M, S)>,
 }
 
@@ -31,6 +33,7 @@ pub struct InsertManyPluck<M, V = M, T = M, K = NoConflict> {
     items: Vec<V>,
     field: &'static str,
     conflict: K,
+    fallback: bool,
     marker: PhantomData<fn() -> (M, T)>,
 }
 
@@ -38,7 +41,7 @@ pub fn insert_many<M>() -> InsertMany<M>
 where
     M: DinocoInsertable,
 {
-    InsertMany { items: Vec::new(), conflict: NoConflict, marker: PhantomData }
+    InsertMany { items: Vec::new(), conflict: NoConflict, fallback: false, marker: PhantomData }
 }
 
 impl<M, V> InsertMany<M, V>
@@ -62,7 +65,12 @@ where
     {
         let target = callback(M::Where::default()).conflict_fields(<M as DinocoEntity>::FIELDS);
 
-        InsertMany { items: self.items, conflict: OnConflict::new(target), marker: PhantomData }
+        InsertMany {
+            items: self.items,
+            conflict: OnConflict::new(target),
+            fallback: self.fallback,
+            marker: PhantomData,
+        }
     }
 
     /// Updates the existing row of every payload that collides with one on
@@ -86,7 +94,12 @@ where
         let target = target(M::Where::default()).conflict_fields(<M as DinocoEntity>::FIELDS);
         let sets = conflict_sets(update(M::Update::default()));
 
-        InsertMany { items: self.items, conflict: OnConflictUpdate::new(target, sets), marker: PhantomData }
+        InsertMany {
+            items: self.items,
+            conflict: OnConflictUpdate::new(target, sets),
+            fallback: self.fallback,
+            marker: PhantomData,
+        }
     }
 }
 
@@ -101,14 +114,19 @@ where
         N: InsertPayload<M>,
         I: IntoIterator<Item = N>,
     {
-        InsertMany { items: items.into_iter().collect(), conflict: self.conflict, marker: PhantomData }
+        InsertMany {
+            items: items.into_iter().collect(),
+            conflict: self.conflict,
+            fallback: self.fallback,
+            marker: PhantomData,
+        }
     }
 
     pub fn returning<S>(self) -> InsertManyReturning<M, V, S, K>
     where
         S: DinocoProjection<M>,
     {
-        InsertManyReturning { items: self.items, conflict: self.conflict, marker: PhantomData }
+        InsertManyReturning { items: self.items, conflict: self.conflict, fallback: self.fallback, marker: PhantomData }
     }
 
     /// Inserts every row and returns a single column back instead of a full
@@ -120,7 +138,21 @@ where
     {
         let field = callback(M::Where::default()).field_name();
 
-        InsertManyPluck { items: self.items, field, conflict: self.conflict, marker: PhantomData }
+        InsertManyPluck {
+            items: self.items,
+            field,
+            conflict: self.conflict,
+            fallback: self.fallback,
+            marker: PhantomData,
+        }
+    }
+
+    /// Lets this write move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
     }
 
     // Not an `async fn`: the builder is taken apart first, so the future
@@ -129,18 +161,20 @@ where
     where
         C: MutationExecutor,
     {
-        let Self { items, conflict, .. } = self;
+        let Self { items, conflict, fallback, .. } = self;
 
         async move {
+            // One database runs every query of the write: its model's.
+            let client = client.routed(Route::of::<M>(fallback)).map_err(CreateError::from_database)?;
             if !K::FAILS {
                 // Boxed: handling conflicts keeps its state out of every plain insert.
-                return Box::pin(execute_insert_on_conflict::<M, V, C>(items, conflict.into_conflict(), &client)).await;
+                return Box::pin(execute_insert_on_conflict::<M, V, _>(items, conflict.into_conflict(), &client)).await;
             }
 
             if V::HAS_NESTED {
-                execute_insert_payloads::<M, V, V, C>(&items, &client).await.map_err(CreateError::from_database)?;
+                execute_insert_payloads::<M, V, V, _>(&items, &client).await.map_err(CreateError::from_database)?;
             } else {
-                execute_insert_owned::<M, V, C>(items, &client).await.map_err(CreateError::from_database)?;
+                execute_insert_owned::<M, V, _>(items, &client).await.map_err(CreateError::from_database)?;
             }
 
             Ok(())
@@ -166,16 +200,26 @@ where
         InsertManyReturningTransform { inner: self, transform: callback }
     }
 
+    /// Lets this write move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
+    }
+
     pub fn execute<C>(self, client: C) -> impl Future<Output = Result<Vec<S>, CreateError>>
     where
         C: MutationExecutor,
     {
-        let Self { items, conflict, .. } = self;
+        let Self { items, conflict, fallback, .. } = self;
 
         async move {
+            // One database runs every query of the write: its model's.
+            let client = client.routed(Route::of::<M>(fallback)).map_err(CreateError::from_database)?;
             if !K::FAILS {
                 // Boxed: the read back keeps its state out of every plain insert.
-                return Box::pin(execute_insert_or_existing::<M, V, S, C>(
+                return Box::pin(execute_insert_or_existing::<M, V, S, _>(
                     items,
                     conflict.into_conflict(),
                     S::FIELDS,
@@ -185,15 +229,15 @@ where
             }
 
             if !V::HAS_NESTED {
-                return execute_insert_owned_returning::<M, V, S, C>(items, &client)
+                return execute_insert_owned_returning::<M, V, S, _>(items, &client)
                     .await
                     .map_err(CreateError::from_database);
             }
 
-            let inserted = execute_insert_payloads_returning::<M, V, V, C>(&items, &client)
+            let inserted = execute_insert_payloads_returning::<M, V, V, _>(&items, &client)
                 .await
                 .map_err(CreateError::from_database)?;
-            reload_inserted::<M, S, C>(&inserted, &client).await.map_err(CreateError::from_database)
+            reload_inserted::<M, S, _>(&inserted, &client).await.map_err(CreateError::from_database)
         }
     }
 }
@@ -205,16 +249,26 @@ where
     PluckValue<T>: DinocoRowModel,
     K: ConflictMode,
 {
+    /// Lets this write move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
+    }
+
     pub fn execute<C>(self, client: C) -> impl Future<Output = Result<Vec<T>, CreateError>>
     where
         C: MutationExecutor,
     {
-        let Self { items, field, conflict, .. } = self;
+        let Self { items, field, conflict, fallback, .. } = self;
 
         async move {
+            // One database runs every query of the write: its model's.
+            let client = client.routed(Route::of::<M>(fallback)).map_err(CreateError::from_database)?;
             if !K::FAILS {
                 let fields = single_field(field, <M as DinocoEntity>::FIELDS);
-                let rows = Box::pin(execute_insert_or_existing::<M, V, PluckValue<T>, C>(
+                let rows = Box::pin(execute_insert_or_existing::<M, V, PluckValue<T>, _>(
                     items,
                     conflict.into_conflict(),
                     fields,
@@ -226,15 +280,15 @@ where
             }
 
             if !V::HAS_NESTED {
-                return execute_insert_owned_returning_field::<M, V, T, C>(items, field, &client)
+                return execute_insert_owned_returning_field::<M, V, T, _>(items, field, &client)
                     .await
                     .map_err(CreateError::from_database);
             }
 
-            let inserted = execute_insert_payloads_returning::<M, V, V, C>(&items, &client)
+            let inserted = execute_insert_payloads_returning::<M, V, V, _>(&items, &client)
                 .await
                 .map_err(CreateError::from_database)?;
-            reload_inserted_field::<M, T, C>(&inserted, field, &client).await.map_err(CreateError::from_database)
+            reload_inserted_field::<M, T, _>(&inserted, field, &client).await.map_err(CreateError::from_database)
         }
     }
 }

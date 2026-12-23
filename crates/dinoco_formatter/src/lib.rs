@@ -7,7 +7,7 @@ mod value;
 
 use dinoco_compiler::{CompileError, Schema, SchemaItem};
 
-use crate::config::format_config;
+use crate::config::{format_config, format_database, format_workspace};
 use crate::layout::LayoutHints;
 use crate::model::{format_enum, format_model, format_model_with_layout};
 
@@ -42,20 +42,17 @@ pub fn format_from_raw(source: &str) -> Result<String, CompileError> {
 }
 
 pub fn format_from_raw_with_config(source: &str, config: &FormatterConfig) -> Result<String, CompileError> {
-    let parsed = dinoco_compiler::parse(source)?;
-    let schema = if parsed.imports().next().is_some() || parsed.config_imports().next().is_some() {
-        parsed
-    } else {
-        dinoco_compiler::compile(source)?
-    };
+    // Syntax only: a file of a models folder refers to models of the other
+    // files, and `schema.dinoco` to folders, so neither validates alone.
+    let schema = dinoco_compiler::parse(source)?;
     let layout = LayoutHints::from_source(source, &schema);
     let formatted = format_schema_with_layout(&schema, config, &layout);
 
     Ok(if config.strip_comments { formatted } else { comments::restore(source, &formatted) })
 }
 
-/// Formats an imported schema document without requiring the main project's
-/// database configuration to be present in the fragment.
+/// Formats a file of a models folder. The same as [`format_from_raw_with_config`],
+/// kept for editors that format fragments through it.
 pub fn format_fragment_from_raw_with_config(source: &str, config: &FormatterConfig) -> Result<String, CompileError> {
     let schema = dinoco_compiler::parse(source)?;
     let layout = LayoutHints::from_source(source, &schema);
@@ -73,6 +70,8 @@ pub fn format_schema(schema: &Schema, config: &FormatterConfig) -> String {
             match item {
                 SchemaItem::Import(import) => format_import(import, config),
                 SchemaItem::Config(config_block) => format_config(config_block, config),
+                SchemaItem::Database(database) => format_database(database, config),
+                SchemaItem::Workspace(workspace) => format_workspace(workspace, config),
                 SchemaItem::Enum(enum_def) => format_enum(enum_def, config),
                 SchemaItem::Model(model) => format_model(model, config),
             },
@@ -97,6 +96,8 @@ fn format_schema_with_layout(schema: &Schema, config: &FormatterConfig, layout: 
             match item {
                 SchemaItem::Import(import) => format_import(import, config),
                 SchemaItem::Config(config_block) => format_config(config_block, config),
+                SchemaItem::Database(database) => format_database(database, config),
+                SchemaItem::Workspace(workspace) => format_workspace(workspace, config),
                 SchemaItem::Enum(enum_def) => format_enum(enum_def, config),
                 SchemaItem::Model(model) => {
                     format_model_with_layout(model, config, layout.model_blank_lines(&model.name))

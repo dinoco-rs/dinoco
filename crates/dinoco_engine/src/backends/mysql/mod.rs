@@ -154,6 +154,9 @@ impl MySqlAdapter {
                         };
                         let _ = reply.send(result);
                     }
+                    LiveTransactionMessage::Prepare { reply } => {
+                        let _ = reply.send(Err(crate::cannot_prepare()));
+                    }
                     LiveTransactionMessage::Commit { reply } => {
                         let result = transaction.commit().await.map_err(anyhow::Error::from);
                         let _ = reply.send(result);
@@ -166,6 +169,64 @@ impl MySqlAdapter {
                     }
                 }
             }
+        });
+
+        ready_receiver.await.map_err(|_| anyhow!("mysql transaction worker stopped during BEGIN"))??;
+        Ok(sender)
+    }
+
+    /// An XA transaction: `XA START 'id'`, prepared for a two-phase commit
+    /// with `XA END` and `XA PREPARE`.
+    pub(crate) async fn begin_two_phase_transaction(
+        &self,
+        id: String,
+    ) -> anyhow::Result<tokio::sync::mpsc::Sender<LiveTransactionMessage>> {
+        let pool = self.pool.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            let mut connection = match pool.get_conn().await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    let _ = ready_sender.send(Err(anyhow::Error::from(error)));
+                    return;
+                }
+            };
+            if let Err(error) = connection.query_drop(format!("XA START '{id}'")).await {
+                let _ = ready_sender.send(Err(anyhow::Error::from(error)));
+                return;
+            }
+            let mut transaction = XaTransaction::new(connection, id);
+            let _ = ready_sender.send(Ok(()));
+
+            while let Some(message) = receiver.recv().await {
+                match message {
+                    LiveTransactionMessage::Execute { command, reply } => {
+                        let result = match (*command).compile(Dialect::Mysql) {
+                            Ok(mut command) => execute_transaction_command(transaction.connection(), &mut command)
+                                .await
+                                .and_then(|raw| command.finish(raw)),
+                            Err(error) => Err(error),
+                        };
+                        let _ = reply.send(result);
+                    }
+                    LiveTransactionMessage::Prepare { reply } => {
+                        let _ = reply.send(transaction.prepare().await);
+                    }
+                    LiveTransactionMessage::Commit { reply } => {
+                        let _ = reply.send(transaction.commit(&pool).await);
+                        return;
+                    }
+                    LiveTransactionMessage::Rollback { reply } => {
+                        let _ = reply.send(transaction.rollback(&pool).await);
+                        return;
+                    }
+                }
+            }
+
+            // The transaction was dropped unfinished.
+            let _ = transaction.rollback(&pool).await;
         });
 
         ready_receiver.await.map_err(|_| anyhow!("mysql transaction worker stopped during BEGIN"))??;
@@ -262,8 +323,141 @@ where
     Ok(items)
 }
 
+/// The XA transaction of a two-phase commit, on its pooled connection.
+/// Dropped while the transaction may still be open on it (its worker
+/// panicked, or finishing failed), it disconnects instead of handing the
+/// connection back to the pool mid-transaction.
+struct XaTransaction {
+    connection: Option<mysql_async::Conn>,
+    id: String,
+    /// `XA END` ran.
+    ended: bool,
+    prepared: bool,
+    /// `XA PREPARE` failed, and MySQL rolled the transaction back.
+    gone: bool,
+    open: bool,
+}
+
+impl XaTransaction {
+    fn new(connection: mysql_async::Conn, id: String) -> Self {
+        Self { connection: Some(connection), id, ended: false, prepared: false, gone: false, open: true }
+    }
+
+    fn connection(&mut self) -> &mut mysql_async::Conn {
+        self.connection.as_mut().expect("the connection is held until the transaction ends")
+    }
+
+    async fn run(&mut self, statement: &str) -> anyhow::Result<()> {
+        let sql = format!("{statement} '{}'", self.id);
+        Ok(self.connection().query_drop(sql).await?)
+    }
+
+    async fn end(&mut self) -> anyhow::Result<()> {
+        if !self.ended {
+            self.run("XA END").await?;
+            self.ended = true;
+        }
+        Ok(())
+    }
+
+    async fn prepare(&mut self) -> anyhow::Result<()> {
+        let result = match self.end().await {
+            Ok(()) => self.run("XA PREPARE").await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => self.prepared = true,
+            Err(_) => {
+                // Whatever is left of it, roll it back now; the connection
+                // is closed afterwards all the same.
+                let _ = self.run("XA ROLLBACK").await;
+                self.gone = true;
+            }
+        }
+        result
+    }
+
+    async fn commit(&mut self, pool: &Pool) -> anyhow::Result<()> {
+        let result = if self.prepared {
+            self.finish_prepared(pool, "XA COMMIT").await
+        } else {
+            match self.end().await {
+                Ok(()) => {
+                    let sql = format!("XA COMMIT '{}' ONE PHASE", self.id);
+                    self.connection().query_drop(sql).await.map_err(anyhow::Error::from)
+                }
+                Err(error) => Err(error),
+            }
+        };
+        self.open = result.is_err();
+        result
+    }
+
+    async fn rollback(&mut self, pool: &Pool) -> anyhow::Result<()> {
+        if self.gone {
+            return Ok(());
+        }
+        let result = if self.prepared {
+            self.finish_prepared(pool, "XA ROLLBACK").await
+        } else {
+            match self.end().await {
+                Ok(()) => self.run("XA ROLLBACK").await,
+                Err(error) => Err(error),
+            }
+        };
+        self.open = result.is_err();
+        result
+    }
+
+    /// `XA COMMIT` or `XA ROLLBACK` of the prepared transaction, which
+    /// outlives its connection: when that connection broke, it runs again on
+    /// a fresh one.
+    async fn finish_prepared(&mut self, pool: &Pool, statement: &str) -> anyhow::Result<()> {
+        let sql = format!("{statement} '{}'", self.id);
+        match self.connection().query_drop(sql.as_str()).await {
+            Ok(()) => Ok(()),
+            Err(error @ mysql_async::Error::Server(_)) => Err(error.into()),
+            Err(error) => match pool.get_conn().await {
+                Ok(mut fresh) => fresh.query_drop(sql).await.map_err(anyhow::Error::from),
+                Err(_) => Err(error.into()),
+            },
+        }
+    }
+}
+
+impl Drop for XaTransaction {
+    fn drop(&mut self) {
+        if self.open
+            && let Some(connection) = self.connection.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let _ = connection.disconnect().await;
+            });
+        }
+    }
+}
+
+/// A connection holding a transaction: a `start_transaction` one, or a
+/// connection in an XA transaction.
+trait TransactionConnection: Queryable {
+    fn affected(&self) -> u64;
+}
+
+impl TransactionConnection for mysql_async::Transaction<'_> {
+    fn affected(&self) -> u64 {
+        self.affected_rows()
+    }
+}
+
+impl TransactionConnection for mysql_async::Conn {
+    fn affected(&self) -> u64 {
+        self.affected_rows()
+    }
+}
+
 async fn execute_transaction_command(
-    transaction: &mut mysql_async::Transaction<'_>,
+    transaction: &mut impl TransactionConnection,
     command: &mut CompiledTransactionCommand,
 ) -> anyhow::Result<RawTransactionOutput> {
     if command.atomic_update_returning {
@@ -295,7 +489,7 @@ async fn execute_transaction_command(
 }
 
 async fn execute_transaction_statement(
-    transaction: &mut mysql_async::Transaction<'_>,
+    transaction: &mut impl TransactionConnection,
     command: &mut CompiledTransactionStatement,
 ) -> anyhow::Result<RawTransactionOutput> {
     if command.sql.is_empty() {
@@ -312,7 +506,7 @@ async fn execute_transaction_statement(
         }
         TransactionCommandKind::Execute => {
             transaction.exec_drop(command.sql.as_str(), params).await?;
-            Ok(RawTransactionOutput::Affected(transaction.affected_rows() as usize))
+            Ok(RawTransactionOutput::Affected(transaction.affected() as usize))
         }
     }
 }

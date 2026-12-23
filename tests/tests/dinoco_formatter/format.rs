@@ -39,62 +39,64 @@ enum OfficeType{admin member}
 }
 
 #[test]
-fn formatter_keeps_env_urls_readable() {
-    let raw = r#"
-config {
-database = "postgresql"
-database_url = env("DATABASE_URL")
-read_replicas = [env("DATABASE_REPLICA_URL")]
-}
-"#;
+fn formatter_lays_out_databases_and_workspaces() {
+    let raw = r#"database Main{database="postgresql" database_url=env("DATABASE_URL") models_folder="entities" fallback Standby read_replicas=[{database_url=env("A")},{database_url=env("B")}]}
+database Standby{database="postgresql" database_url=env("STANDBY_DATABASE_URL")}
+workspace{dev{database Main} prod{with_multi_database true databases[Main,Standby]}}"#;
 
-    let formatted = dinoco_formatter::format_from_raw(raw).expect("format");
-
-    assert!(formatted.contains("database_url"));
-    assert!(formatted.contains("env(\"DATABASE_URL\")"));
-    assert!(formatted.contains("read_replicas = ["));
-    assert!(formatted.contains("env(\"DATABASE_REPLICA_URL\")"));
-}
-
-#[test]
-fn formatter_formats_logger_and_pool_sizes() {
-    let formatted = dinoco_formatter::format_from_raw(
-        r#"config { database="postgresql" database_url=env("DATABASE_URL") with_logger=true min_connection=2 max_connection=10 }"#,
-    )
-    .expect("format config values");
-
-    assert!(formatted.contains("with_logger    = true"));
-    assert!(formatted.contains("min_connection = 2"));
-    assert!(formatted.contains("max_connection = 10"));
-    assert_eq!(formatted, dinoco_formatter::format_from_raw(&formatted).expect("format must be stable"));
-}
-
-#[test]
-fn formatter_formats_workspace_configs() {
-    let raw = r#"
-config { workspace { dev { database="sqlite" database_url=env("DEV_DATABASE_URL") } prod { database="postgresql" database_url=env("PROD_DATABASE_URL") } } }
-"#;
-
-    let formatted = dinoco_formatter::format_from_raw(raw).expect("format workspaces");
+    let formatted = dinoco_formatter::format_from_raw(raw).expect("format schema.dinoco");
 
     assert_eq!(
         formatted,
-        r#"config {
-    workspace {
-        dev {
-            database     = "sqlite"
-            database_url = env("DEV_DATABASE_URL")
-        }
+        r#"database Main {
+    database      = "postgresql"
+    database_url  = env("DATABASE_URL")
+    models_folder = "entities"
+    fallback Standby
 
-        prod {
-            database     = "postgresql"
-            database_url = env("PROD_DATABASE_URL")
-        }
+    read_replicas [
+        { database_url = env("A") },
+        { database_url = env("B") }
+    ]
+}
+
+database Standby {
+    database     = "postgresql"
+    database_url = env("STANDBY_DATABASE_URL")
+}
+
+workspace {
+    dev {
+        database Main
+    }
+
+    prod {
+        with_multi_database true
+        databases [Main, Standby]
     }
 }
 "#
     );
-    assert_eq!(formatted, dinoco_formatter::format_from_raw(&formatted).expect("workspace format is stable"));
+    assert_eq!(formatted, dinoco_formatter::format_from_raw(&formatted).expect("format must be stable"));
+}
+
+#[test]
+fn formatter_writes_one_entry_objects_inline() {
+    let formatted = dinoco_formatter::format_from_raw(
+        r#"database Main { database = "sqlite" database_url = env("DATABASE_URL") models_folder = "entities" prefix = "main" transform = { file_name = "transforms/main.rs" } }"#,
+    )
+    .expect("format database");
+
+    assert!(formatted.contains("    prefix        = \"main\"\n"), "{formatted}");
+    assert!(formatted.contains("    transform     = { file_name = \"transforms/main.rs\" }\n"), "{formatted}");
+}
+
+#[test]
+fn formatter_keeps_a_removed_config_block_for_the_compiler_to_report() {
+    let formatted = dinoco_formatter::format_from_raw(r#"config{database="sqlite" database_url=env("DATABASE_URL")}"#)
+        .expect("format");
+
+    assert_eq!(formatted, "config {\n    database     = \"sqlite\"\n    database_url = env(\"DATABASE_URL\")\n}\n");
 }
 
 #[test]
@@ -352,35 +354,18 @@ fn formatter_keeps_updated_at_attributes() {
 }
 
 #[test]
-fn formats_schema() {
-    let raw = r#"config{database="postgresql" database_url=env("DATABASE_URL") read_replicas=[env("A"),env("B")]}enum Status{Active Pending}model User{id String @id @default(uuid())email String tokens Token[]}model Token{id String @id @default(uuid())user User? @relation(fields:[user_id],references:[id],onDelete:Cascade)user_id String?}"#;
+fn formats_models() {
+    let raw = r#"enum Status{Active Pending}model User{id String @id @default(uuid())email String tokens Token[]}model Token{id String @id @default(uuid())user User? @relation(fields:[user_id],references:[id],onDelete:Cascade)user_id String?}"#;
 
     let formatted = dinoco_formatter::format_from_raw(raw).expect("format");
 
-    assert!(formatted.contains("config {\n"));
-    assert!(formatted.contains("read_replicas = [\n"));
     assert!(formatted.contains("enum Status {\n"));
     assert!(formatted.contains("model User {\n"));
     assert!(formatted.contains("@relation(fields: [user_id], references: [id], onDelete: Cascade)"));
 }
 
 #[test]
-fn formats_imports_and_object_values_without_resolving_files() {
-    let raw = r#"import{BusinessStatus,AccountType}from"./shared/enums.dinoco"config{imports=["models.dinoco","enums.dinoco"] extras=[{into="enum" derive="ZodSchema" import="use zod_rs::prelude::*"}]}"#;
-
-    let formatted = dinoco_formatter::format_from_raw(raw).expect("format");
-
-    assert!(formatted.contains("import { BusinessStatus, AccountType } from \"./shared/enums.dinoco\""));
-    assert!(formatted.contains("imports = ["));
-    assert!(formatted.contains("\"models.dinoco\","));
-    assert!(formatted.contains("extras  = ["));
-    assert!(formatted.contains("into = \"enum\""));
-    assert!(formatted.contains("derive = \"ZodSchema\""));
-    assert!(formatted.contains("import = \"use zod_rs::prelude::*\""));
-}
-
-#[test]
-fn formats_imported_snowflake_models_without_project_config() {
+fn formats_snowflake_models_without_a_database() {
     let raw = "model Account{id Integer @id @default(snowflake())}";
 
     let formatted = dinoco_formatter::format_fragment_from_raw_with_config(raw, &FormatterConfig::default())
@@ -483,10 +468,11 @@ archived Boolean
 #[test]
 fn formatter_keeps_watch_changes_and_the_replication_url() {
     let raw = r#"
-config {
+database Main {
 database = "postgresql"
 database_url = env("DATABASE_URL")
 replication_url = env("REPLICATION_DATABASE_URL")
+models_folder = "entities"
 }
 
 model Account{

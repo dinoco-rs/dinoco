@@ -1,119 +1,11 @@
 use std::collections::HashSet;
 
 use tower_lsp_server::ls_types::{
-    CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit, Documentation, InsertTextFormat,
-    MarkupContent, MarkupKind, ParameterInformation, ParameterLabel, Position, Range, SignatureHelp,
-    SignatureInformation, TextEdit,
+    CompletionItem, CompletionItemKind, CompletionResponse, Documentation, InsertTextFormat, MarkupContent, MarkupKind,
+    ParameterInformation, ParameterLabel, Position, SignatureHelp, SignatureInformation,
 };
 
 use crate::document::{BlockKind, DocumentIndex, FieldInfo, line_prefix, scalar_types};
-use crate::workspace::ImportPathSuggestion;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ImportCompletionContext {
-    Symbols { path: Option<String> },
-    Path { fragment: String, replace: Range, quoted: bool },
-}
-
-pub fn import_completion_context(source: &str, position: Position) -> Option<ImportCompletionContext> {
-    let line = source.lines().nth(position.line as usize)?;
-    let cursor = utf16_byte_offset(line, position.character);
-    let trimmed_start = line.len() - line.trim_start().len();
-    if !line[trimmed_start..].starts_with("import") {
-        return None;
-    }
-
-    let open = line.find('{')?;
-    let close = line[open + 1..].find('}').map(|offset| open + 1 + offset);
-    if cursor > open && close.is_none_or(|close| cursor <= close) {
-        let path = close.and_then(|close| import_path_after(&line[close + 1..]));
-        return Some(ImportCompletionContext::Symbols { path });
-    }
-
-    let close = close?;
-    let after_close = &line[close + 1..];
-    let from_offset = after_close.find("from").map(|offset| close + 1 + offset)?;
-    let after_from = from_offset + "from".len();
-    if cursor < after_from {
-        return None;
-    }
-    let tail = &line[after_from..];
-    if let Some(quote_offset) = tail.find('"') {
-        let quote = after_from + quote_offset;
-        if cursor <= quote {
-            return None;
-        }
-        let close_quote = line[quote + 1..].find('"').map(|offset| quote + 1 + offset).unwrap_or(cursor);
-        if cursor > close_quote {
-            return None;
-        }
-        let end = close_quote.max(cursor);
-        return Some(ImportCompletionContext::Path {
-            fragment: line[quote + 1..cursor].to_string(),
-            replace: Range::new(
-                Position::new(position.line, utf16_len(&line[..quote + 1])),
-                Position::new(position.line, utf16_len(&line[..end])),
-            ),
-            quoted: true,
-        });
-    }
-
-    let value_start = after_from + tail.len() - tail.trim_start().len();
-    if cursor < value_start {
-        return None;
-    }
-    Some(ImportCompletionContext::Path {
-        fragment: line[value_start..cursor].trim().to_string(),
-        replace: Range::new(
-            Position::new(position.line, utf16_len(&line[..value_start])),
-            Position::new(position.line, utf16_len(&line[..cursor])),
-        ),
-        quoted: false,
-    })
-}
-
-pub fn import_symbol_completions(index: &DocumentIndex) -> CompletionResponse {
-    let items = index
-        .declarations()
-        .filter_map(|block| {
-            let name = block.name.as_ref()?;
-            match block.kind {
-                BlockKind::Model => Some(value(&name.name, CompletionItemKind::CLASS, "Imported model", &name.name)),
-                BlockKind::Enum => Some(value(&name.name, CompletionItemKind::ENUM, "Imported enum", &name.name)),
-                BlockKind::Config => None,
-            }
-        })
-        .collect();
-    CompletionResponse::Array(items)
-}
-
-pub fn import_path_completions(
-    suggestions: Vec<ImportPathSuggestion>,
-    replace: Range,
-    quoted: bool,
-) -> CompletionResponse {
-    CompletionResponse::Array(
-        suggestions
-            .into_iter()
-            .map(|suggestion| {
-                let kind = if suggestion.directory { CompletionItemKind::FOLDER } else { CompletionItemKind::FILE };
-                let new_text = if quoted { suggestion.path.clone() } else { format!("\"{}\"", suggestion.path) };
-                CompletionItem {
-                    label: suggestion.path,
-                    kind: Some(kind),
-                    detail: Some(if suggestion.directory {
-                        "Dinoco schema directory".to_string()
-                    } else {
-                        "Dinoco schema file".to_string()
-                    }),
-                    text_edit: Some(CompletionTextEdit::Edit(TextEdit { range: replace, new_text })),
-                    ..CompletionItem::default()
-                }
-            })
-            .collect(),
-    )
-}
-
 pub fn complete(source: &str, index: &DocumentIndex, position: Position) -> CompletionResponse {
     let prefix = line_prefix(source, position);
     let block = index.block_at(position);
@@ -131,7 +23,8 @@ pub fn complete(source: &str, index: &DocumentIndex, position: Position) -> Comp
     }
 
     match block.map(|block| block.kind) {
-        Some(BlockKind::Config) => CompletionResponse::Array(config_completions(prefix)),
+        Some(BlockKind::Config | BlockKind::Database) => CompletionResponse::Array(database_completions(prefix)),
+        Some(BlockKind::Workspace) => CompletionResponse::Array(workspace_completions(source, prefix, index, position)),
         Some(BlockKind::Model) => CompletionResponse::Array(model_completions(prefix, index)),
         Some(BlockKind::Enum) => CompletionResponse::Array(enum_completions(prefix)),
         None => CompletionResponse::Array(root_completions()),
@@ -220,16 +113,16 @@ pub fn signature(source: &str, position: Position) -> Option<SignatureHelp> {
 fn root_completions() -> Vec<CompletionItem> {
     vec![
         snippet(
-            "import",
+            "database",
             CompletionItemKind::MODULE,
-            "Import models or enums from another schema file",
-            "import { ${1:Symbol} } from \"${2:./models.dinoco}\"",
+            "A database, in schema.dinoco",
+            "database ${1:Main} {\n    database      = \"${2|postgresql,mysql,sqlite|}\"\n    database_url  = env(\"${3:DATABASE_URL}\")\n    models_folder = \"${4:entities}\"\n}\n",
         ),
         snippet(
-            "config",
+            "workspace",
             CompletionItemKind::MODULE,
-            "Database configuration",
-            "config {\n    database = \"${1|postgresql,mysql,sqlite|}\"\n    database_url = env(\"${2:DATABASE_URL}\")\n    read_replicas = []\n}\n",
+            "The databases each environment runs, in schema.dinoco",
+            "workspace {\n    ${1:dev} {\n        database ${2:Main}\n    }\n}\n",
         ),
         snippet(
             "model",
@@ -246,14 +139,24 @@ fn root_completions() -> Vec<CompletionItem> {
     ]
 }
 
-fn config_completions(prefix: &str) -> Vec<CompletionItem> {
-    let trimmed = prefix.trim();
+/// The key a `database` block line starts with, when the cursor is past it:
+/// `database = "`, or `fallback ` without `=`.
+fn entry_key(prefix: &str) -> Option<&str> {
+    let trimmed = prefix.trim_start();
     if let Some((key, _)) = trimmed.split_once('=') {
-        return match key.trim() {
+        return Some(key.trim());
+    }
+    let (key, _) = trimmed.split_once(char::is_whitespace)?;
+    Some(key)
+}
+
+fn database_completions(prefix: &str) -> Vec<CompletionItem> {
+    if let Some(key) = entry_key(prefix) {
+        return match key {
             "database" => vec![
-                value("postgresql", CompletionItemKind::ENUM_MEMBER, "PostgreSQL adapter", "\"postgresql\""),
-                value("mysql", CompletionItemKind::ENUM_MEMBER, "MySQL adapter", "\"mysql\""),
-                value("sqlite", CompletionItemKind::ENUM_MEMBER, "SQLite adapter", "\"sqlite\""),
+                value("postgresql", CompletionItemKind::ENUM_MEMBER, "PostgreSQL", "\"postgresql\""),
+                value("mysql", CompletionItemKind::ENUM_MEMBER, "MySQL", "\"mysql\""),
+                value("sqlite", CompletionItemKind::ENUM_MEMBER, "SQLite", "\"sqlite\""),
             ],
             "connection" => vec![
                 value("direct", CompletionItemKind::ENUM_MEMBER, "Direct PostgreSQL pool", "\"direct\""),
@@ -266,43 +169,39 @@ fn config_completions(prefix: &str) -> Vec<CompletionItem> {
                 "env(\"${1:DATABASE_URL}\")",
             )],
             "read_replicas" => vec![snippet(
-                "[env(...)]",
+                "[{ database_url = env(...) }]",
                 CompletionItemKind::VALUE,
-                "Environment-backed read replicas",
-                "[env(\"${1:DATABASE_REPLICA_URL}\")]",
+                "Read replicas, each with its own URL",
+                "[\n    { database_url = env(\"${1:DATABASE_REPLICA_URL}\") }\n]",
             )],
-            "imports" => vec![snippet(
-                "schema files",
+            "transform" => vec![snippet(
+                "{ file_name = \"...\" }",
                 CompletionItemKind::FILE,
-                "Import every declaration from schema files",
-                "[\"${1:models/account.dinoco}\"]",
+                "The transform of the database's generated code, relative to dinoco/",
+                "{ file_name = \"${1:transform.rs}\" }",
             )],
-            "with_logger" => vec![
-                value("true", CompletionItemKind::VALUE, "Enable SQL query logging", "true"),
-                value("false", CompletionItemKind::VALUE, "Disable SQL query logging", "false"),
-            ],
-            "min_connection" => {
-                vec![value("2", CompletionItemKind::VALUE, "Default minimum PostgreSQL Direct connections", "2")]
-            }
-            "max_connection" => {
-                vec![value("10", CompletionItemKind::VALUE, "Default maximum PostgreSQL Direct connections", "10")]
-            }
             _ => Vec::new(),
         };
     }
 
     vec![
         snippet(
-            "workspace",
-            CompletionItemKind::MODULE,
-            "Named database configurations",
-            "workspace {\n    ${1:dev} {\n        database = \"${2|postgresql,mysql,sqlite|}\"\n        database_url = env(\"${3:DATABASE_URL}\")\n    }\n}",
-        ),
-        snippet(
             "database",
             CompletionItemKind::PROPERTY,
-            "Database adapter",
+            "Database engine",
             "database = \"${1|postgresql,mysql,sqlite|}\"",
+        ),
+        snippet(
+            "database_url",
+            CompletionItemKind::PROPERTY,
+            "Primary database URL",
+            "database_url = env(\"${1:DATABASE_URL}\")",
+        ),
+        snippet(
+            "models_folder",
+            CompletionItemKind::PROPERTY,
+            "Folder of the database's .dinoco files, relative to dinoco/",
+            "models_folder = \"${1:entities}\"",
         ),
         snippet(
             "connection",
@@ -311,12 +210,11 @@ fn config_completions(prefix: &str) -> Vec<CompletionItem> {
             "connection = \"${1|direct,pgbouncer|}\"",
         ),
         snippet(
-            "database_url",
+            "prefix",
             CompletionItemKind::PROPERTY,
-            "Primary database URL",
-            "database_url = env(\"${1:DATABASE_URL}\")",
+            "Prefix of the generated Rust names in a multi-database workspace",
+            "prefix = \"${1:billing}\"",
         ),
-        snippet("read_replicas", CompletionItemKind::PROPERTY, "Read replica URLs", "read_replicas = [${1}]"),
         snippet(
             "replication_url",
             CompletionItemKind::PROPERTY,
@@ -324,10 +222,22 @@ fn config_completions(prefix: &str) -> Vec<CompletionItem> {
             "replication_url = env(\"${1:REPLICATION_DATABASE_URL}\")",
         ),
         snippet(
-            "imports",
+            "read_replicas",
             CompletionItemKind::PROPERTY,
-            "Schema files imported by schema.dinoco",
-            "imports = [\"${1:models/account.dinoco}\"]",
+            "Read replicas",
+            "read_replicas [\n    { database_url = env(\"${1:DATABASE_REPLICA_URL}\") }\n]",
+        ),
+        snippet(
+            "fallback",
+            CompletionItemKind::PROPERTY,
+            "Database that takes over when this one is down",
+            "fallback ${1:Standby}",
+        ),
+        snippet(
+            "transform",
+            CompletionItemKind::PROPERTY,
+            "Transform of the generated code",
+            "transform = { file_name = \"${1:transform.rs}\" }",
         ),
         snippet(
             "snowflake_node_id",
@@ -335,20 +245,61 @@ fn config_completions(prefix: &str) -> Vec<CompletionItem> {
             "Snowflake node ID",
             "snowflake_node_id = env(\"${1:SNOWFLAKE_NODE_ID}\")",
         ),
-        snippet("with_logger", CompletionItemKind::PROPERTY, "SQL query logging", "with_logger = ${1|true,false|}"),
-        snippet(
-            "min_connection",
-            CompletionItemKind::PROPERTY,
-            "Minimum PostgreSQL Direct pool size",
-            "min_connection = ${1:2}",
-        ),
-        snippet(
-            "max_connection",
-            CompletionItemKind::PROPERTY,
-            "Maximum PostgreSQL Direct pool size",
-            "max_connection = ${1:10}",
-        ),
     ]
+}
+
+/// Inside a `workspace` block: a workspace, or the entries of one.
+fn workspace_completions(source: &str, prefix: &str, index: &DocumentIndex, position: Position) -> Vec<CompletionItem> {
+    if index.workspace_at(position).is_none() {
+        return vec![snippet(
+            "workspace",
+            CompletionItemKind::MODULE,
+            "An environment and the databases it runs",
+            "${1:dev} {\n    database ${2:Main}\n}",
+        )];
+    }
+    // A fallback runs only in place of its primary, never in a workspace.
+    // Read line by line: the line being typed leaves the schema unparsable.
+    let fallbacks = source
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("fallback"))
+        .filter_map(|rest| rest.trim_start().trim_start_matches('=').split_whitespace().next())
+        .collect::<Vec<_>>();
+    let databases = index
+        .blocks
+        .iter()
+        .filter(|block| block.kind == BlockKind::Database)
+        .filter_map(|block| block.name.as_ref().map(|name| name.name.as_str()))
+        .filter(|name| !fallbacks.contains(name))
+        .collect::<Vec<_>>();
+    match entry_key(prefix) {
+        Some("database" | "databases") => databases
+            .iter()
+            .map(|name| value(name, CompletionItemKind::REFERENCE, "Database of schema.dinoco", name))
+            .collect(),
+        Some("with_multi_database") => vec![value("true", CompletionItemKind::VALUE, "Runs several databases", "true")],
+        Some(_) => Vec::new(),
+        None => vec![
+            snippet(
+                "database",
+                CompletionItemKind::PROPERTY,
+                "The one database of the workspace",
+                "database ${1:Main}",
+            ),
+            snippet(
+                "with_multi_database",
+                CompletionItemKind::PROPERTY,
+                "Runs several databases, listed in `databases`",
+                "with_multi_database true\ndatabases [${1:Main}, ${2:Billing}]",
+            ),
+            snippet(
+                "databases",
+                CompletionItemKind::PROPERTY,
+                "The databases of the workspace",
+                "databases [${1:Main}]",
+            ),
+        ],
+    }
 }
 
 fn enum_completions(prefix: &str) -> Vec<CompletionItem> {
@@ -400,7 +351,7 @@ fn model_completions(prefix: &str, index: &DocumentIndex) -> Vec<CompletionItem>
                     items.push(value(&name.name, CompletionItemKind::CLASS, "Relation model", &name.name))
                 }
                 BlockKind::Enum => items.push(value(&name.name, CompletionItemKind::ENUM, "Schema enum", &name.name)),
-                BlockKind::Config => {}
+                BlockKind::Config | BlockKind::Database | BlockKind::Workspace => {}
             }
         }
         return items;
@@ -648,25 +599,4 @@ fn parameter(label: &str, documentation: &str) -> ParameterInformation {
         label: ParameterLabel::Simple(label.to_string()),
         documentation: Some(Documentation::MarkupContent(markdown(documentation))),
     }
-}
-
-fn import_path_after(source: &str) -> Option<String> {
-    let source = source.trim_start().strip_prefix("from")?.trim_start().strip_prefix('"')?;
-    let end = source.find('"')?;
-    Some(source[..end].to_string())
-}
-
-fn utf16_byte_offset(value: &str, target: u32) -> usize {
-    let mut utf16 = 0u32;
-    for (index, character) in value.char_indices() {
-        if utf16 >= target {
-            return index;
-        }
-        utf16 += character.len_utf16() as u32;
-    }
-    value.len()
-}
-
-fn utf16_len(value: &str) -> u32 {
-    value.encode_utf16().count() as u32
 }

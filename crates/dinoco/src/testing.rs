@@ -2,15 +2,19 @@ use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use dinoco_engine::{DatabaseError, DinocoClient, DinocoEntity, ExecutedQuery, TableHooks};
+use dinoco_engine::{DatabaseError, DinocoEntity, ExecutedQuery, TableHooks};
 
-/// Creates a client over a fresh in-memory SQLite database with every table,
-/// index, and foreign key of `dinoco/schema.dinoco` already created — the
-/// same client `connect()` would give you, minus the real database.
+use crate::DinocoClient;
+
+/// Creates a client over fresh in-memory SQLite databases, one per database
+/// of the project, with every table, index, and foreign key of its models
+/// already created: the same client `connect()` would give you, minus the
+/// real databases.
 ///
-/// Each call gets its own empty database, so tests can run in parallel. The
-/// schema is read relative to the current directory, which is the crate root
-/// under `cargo test`. Use [`TestAmbient`] for another path or a workspace.
+/// Each call gets its own empty databases, so tests can run in parallel. The
+/// project is read from `dinoco/schema.dinoco` relative to the current
+/// directory, which is the crate root under `cargo test`. Use
+/// [`TestAmbient`] for another path or a workspace.
 ///
 /// ```ignore
 /// let client = dinoco::create_test_ambient().await?;
@@ -25,11 +29,12 @@ pub async fn create_test_ambient() -> anyhow::Result<DinocoClient> {
 pub struct TestAmbient {
     schema_path: PathBuf,
     workspace: Option<String>,
+    logger: bool,
 }
 
 impl Default for TestAmbient {
     fn default() -> Self {
-        Self { schema_path: PathBuf::from("dinoco/schema.dinoco"), workspace: None }
+        Self { schema_path: PathBuf::from("dinoco/schema.dinoco"), workspace: None, logger: false }
     }
 }
 
@@ -38,15 +43,23 @@ impl TestAmbient {
         Self::default()
     }
 
-    /// Reads the schema from `path` instead of `dinoco/schema.dinoco`.
+    /// Reads the project from `path` instead of `dinoco/schema.dinoco`.
     pub fn schema(mut self, path: impl AsRef<Path>) -> Self {
         self.schema_path = path.as_ref().to_path_buf();
         self
     }
 
-    /// Applies the named `config.workspace` entry before building the tables.
+    /// Builds the databases of the named workspace. Without it, a project
+    /// with one workspace (or none) builds that one's.
     pub fn workspace(mut self, name: impl Into<String>) -> Self {
         self.workspace = Some(name.into());
+        self
+    }
+
+    /// Prints the SQL and parameters of every query, like
+    /// `connect().with_logger(true)`.
+    pub fn with_logger(mut self, enabled: bool) -> Self {
+        self.logger = enabled;
         self
     }
 
@@ -70,50 +83,51 @@ impl TestAmbient {
 #[cfg(feature = "cli")]
 mod ambient {
     use anyhow::Context;
-    use dinoco_compiler::{ConfigValue, Schema};
-    use dinoco_engine::{Backend, DinocoAdapter, DinocoClient, SqliteAdapter};
+    use dinoco_engine::{Backend, DinocoAdapter, SqliteAdapter};
 
     use super::TestAmbient;
+    use crate::{DatabaseClient, DinocoClient};
 
     pub(super) async fn create(ambient: TestAmbient) -> anyhow::Result<DinocoClient> {
-        let schema = read_schema(&ambient)?;
-        let adapter = SqliteAdapter::memory().await?;
-
-        // Tables are created in dependency-free order; SQLite checks foreign
-        // keys on writes, not when a table references one created later.
-        for statement in dinoco_cli::commands::migrate::sqlite_schema_statements(&schema, adapter.clone()) {
-            adapter
-                .execute(&statement, &[])
-                .await
-                .with_context(|| format!("failed to create the test schema with `{statement}`"))?;
-        }
-
-        Ok(DinocoClient::new(Backend::Sqlite(adapter))
-            .with_logger(config_bool(&schema, "with_logger").unwrap_or(false)))
-    }
-
-    fn read_schema(ambient: &TestAmbient) -> anyhow::Result<Schema> {
-        let schema = dinoco_compiler::compile_file(&ambient.schema_path)
+        let path = ambient.schema_path.display();
+        let project = dinoco_compiler::compile_project(&ambient.schema_path)
             .map_err(|error| anyhow::anyhow!(error.to_string()))
-            .with_context(|| format!("failed to compile `{}` for the test ambient", ambient.schema_path.display()))?;
-        let schema = match &ambient.workspace {
-            Some(name) => schema.for_workspace(name).with_context(|| format!("workspace `{name}` was not found"))?,
-            None => schema,
+            .with_context(|| format!("failed to compile `{path}` for the test ambient"))?;
+        let workspaces = project.workspaces().collect::<Vec<_>>();
+        let workspace = match (ambient.workspace.as_deref(), workspaces.as_slice()) {
+            (Some(name), _) => Some(name),
+            (None, [only]) => Some(only.name.as_str()),
+            (None, []) => None,
+            (None, _) => anyhow::bail!(
+                "`{path}` declares several workspaces; pick the test ambient's with \
+                 `TestAmbient::new().workspace(\"...\")`"
+            ),
         };
-        dinoco_cli::schema::validate_schema_relations(&schema)?;
 
-        Ok(schema)
-    }
+        let databases = project.workspace_databases(workspace).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let mut clients = Vec::with_capacity(databases.len());
+        for database in databases {
+            let schema =
+                project
+                    .compile_database(&database.name)
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))
+                    .with_context(|| format!("failed to compile database `{}` for the test ambient", database.name))?;
+            dinoco_cli::schema::validate_schema_relations(&schema)?;
 
-    fn config_value<'a>(schema: &'a Schema, key: &str) -> Option<&'a ConfigValue> {
-        schema.config()?.entries.iter().find(|entry| entry.key == key).map(|entry| &entry.value)
-    }
-
-    fn config_bool(schema: &Schema, key: &str) -> Option<bool> {
-        match config_value(schema, key)? {
-            ConfigValue::Boolean(value) => Some(*value),
-            _ => None,
+            let adapter = SqliteAdapter::memory().await?;
+            // Tables are created in dependency-free order; SQLite checks
+            // foreign keys on writes, not when a table references one created
+            // later.
+            for statement in dinoco_cli::commands::migrate::sqlite_schema_statements(&schema, adapter.clone()) {
+                adapter
+                    .execute(&statement, &[])
+                    .await
+                    .with_context(|| format!("failed to create the test schema with `{statement}`"))?;
+            }
+            clients.push(DatabaseClient::new(database.name.clone(), Backend::Sqlite(adapter)));
         }
+
+        Ok(DinocoClient::from_databases(clients).with_logger(ambient.logger))
     }
 }
 

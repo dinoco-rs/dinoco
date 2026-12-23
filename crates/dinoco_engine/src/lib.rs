@@ -10,9 +10,6 @@ mod transaction;
 mod value;
 mod watch;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
-
 pub use backends::*;
 pub use decode::*;
 pub use error::*;
@@ -156,72 +153,5 @@ impl DinocoMysql for SingleIdRow {
             value => DinocoValue::String(mysql_common::value::convert::from_value_opt::<String>(value).ok()?),
         };
         Some(Self { id })
-    }
-}
-
-pub struct DinocoClient {
-    pub backend: Backend,
-    pub read_replicas: Vec<Backend>,
-    read_replica_index: AtomicUsize,
-    hooks: RwLock<Option<Arc<QueryHooks>>>,
-    replication_url: Option<String>,
-}
-
-impl DinocoClient {
-    pub fn new(backend: Backend) -> Self {
-        Self {
-            backend,
-            read_replicas: Vec::new(),
-            read_replica_index: AtomicUsize::new(0),
-            hooks: RwLock::new(None),
-            replication_url: None,
-        }
-    }
-
-    pub fn with_read_replicas(mut self, read_replicas: Vec<Backend>) -> Self {
-        self.read_replicas = read_replicas;
-        self
-    }
-
-    /// The URL `dinoco::watch` connects to, as the replication user the CLI
-    /// creates for `config.replication_url`. Without it, watches connect
-    /// with the primary database URL, whose user then needs replication
-    /// privileges.
-    pub fn with_replication_url(mut self, url: impl Into<String>) -> Self {
-        self.replication_url = Some(url.into());
-        self
-    }
-
-    /// See [`with_replication_url`](Self::with_replication_url).
-    pub fn replication_url(&self) -> Option<&str> {
-        self.replication_url.as_deref()
-    }
-
-    pub fn with_logger(mut self, enabled: bool) -> Self {
-        self.backend.set_logger(enabled);
-        for replica in &mut self.read_replicas {
-            replica.set_logger(enabled);
-        }
-        self
-    }
-
-    /// Hooks installed by `dinoco::setup_test_methods::<M>`, if any.
-    pub fn query_hooks(&self) -> Option<Arc<QueryHooks>> {
-        self.hooks.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
-    }
-
-    pub fn set_query_hooks(&self, hooks: QueryHooks) {
-        let hooks = (!hooks.is_empty()).then(|| Arc::new(hooks));
-        *self.hooks.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = hooks;
-    }
-
-    pub fn read_backend(&self, primary: bool) -> &Backend {
-        if primary || self.read_replicas.is_empty() {
-            return &self.backend;
-        }
-
-        let index = self.read_replica_index.fetch_add(1, Ordering::Relaxed) % self.read_replicas.len();
-
-        &self.read_replicas[index]
     }
 }

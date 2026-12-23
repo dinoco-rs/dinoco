@@ -18,7 +18,8 @@ fn migrate_generate_help_lists_every_decision_option() {
     let help = stdout(&output);
     for option in [
         "--workspace <NAME>",
-        "--schema-from <NAME>",
+        "--database <NAME>",
+        "--schema-from <DATABASE>",
         "--yes",
         "--allow-destructive",
         "--create-only",
@@ -355,7 +356,7 @@ fn temp_project(name: &str) -> PathBuf {
 
 fn write_schema(project: &Path, schema: &str) {
     fs::create_dir_all(project.join("dinoco")).expect("dinoco dir");
-    fs::write(project.join("dinoco/schema.dinoco"), schema).expect("schema");
+    dinoco_tests::write_project(&project.join("dinoco"), schema).expect("schema");
 }
 
 fn path_str(path: &Path) -> &str {
@@ -363,10 +364,10 @@ fn path_str(path: &Path) -> &str {
 }
 
 fn migration_dirs(project: &Path) -> Vec<PathBuf> {
-    let mut migrations = fs::read_dir(project.join("dinoco/migrations"))
+    let mut migrations = fs::read_dir(project.join("dinoco/migrations/main"))
         .expect("migrations")
         .map(|entry| entry.expect("migration entry").path())
-        .filter(|path| path.is_dir())
+        .filter(|path| path.is_dir() && !path.ends_with("schema"))
         .collect::<Vec<_>>();
     migrations.sort();
     migrations
@@ -409,7 +410,7 @@ fn query_text(db_path: &Path, sql: &str) -> Option<String> {
 fn task_schema(values: &str) -> String {
     format!(
         r#"
-config {{
+database Main {{
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }}
@@ -427,7 +428,7 @@ model Task {{
 }
 
 const USER_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -439,7 +440,7 @@ model User {
 "#;
 
 const USER_WITH_PASSWORD_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -452,7 +453,7 @@ model User {
 "#;
 
 const NICKNAME_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -464,7 +465,7 @@ model User {
 "#;
 
 const DISPLAY_NAME_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -476,7 +477,7 @@ model User {
 "#;
 
 const POSTGRES_SCHEMA: &str = r#"
-config {
+database Main {
     database = "postgresql"
     database_url = env("DATABASE_URL")
 }
@@ -487,18 +488,19 @@ model User {
 "#;
 
 const TWO_WORKSPACES_SCHEMA: &str = r#"
-config {
-    workspace {
-        dev {
-            database = "sqlite"
-            database_url = env("DEV_DATABASE_URL")
-        }
+database Dev {
+    database = "sqlite"
+    database_url = env("DEV_DATABASE_URL")
+}
 
-        prod {
-            database = "sqlite"
-            database_url = env("PROD_DATABASE_URL")
-        }
-    }
+database Prod {
+    database = "sqlite"
+    database_url = env("PROD_DATABASE_URL")
+}
+
+workspace {
+    dev { database Dev }
+    prod { database Prod }
 }
 
 model User {
@@ -507,13 +509,13 @@ model User {
 "#;
 
 const ONE_WORKSPACE_SCHEMA: &str = r#"
-config {
-    workspace {
-        dev {
-            database = "sqlite"
-            database_url = env("DEV_DATABASE_URL")
-        }
-    }
+database Dev {
+    database = "sqlite"
+    database_url = env("DEV_DATABASE_URL")
+}
+
+workspace {
+    dev { database Dev }
 }
 
 model User {

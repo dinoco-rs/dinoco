@@ -52,5 +52,4 @@ pub struct Business {
 
     #[dinoco(one_to_many, foreign_key = "business_id", references = "id")]
     pub support_participants: Vec<SupportParticipant>,
-
 }

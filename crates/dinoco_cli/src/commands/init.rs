@@ -12,6 +12,11 @@ pub struct InitOptions {
     pub connection: Option<&'static str>,
 }
 
+/// The `database` block `dinoco init` writes, and its models folder.
+const DATABASE_NAME: &str = "Main";
+const MODELS_FOLDER: &str = "entities";
+const MODELS_FOLDER_PATH: &str = "dinoco/entities";
+
 const DATABASES: [(&str, &str); 3] =
     [("postgresql", "PostgreSQL"), ("mysql", "MySQL"), ("sqlite", "SQLite (a local database file)")];
 
@@ -56,15 +61,20 @@ pub fn run(options: InitOptions) -> anyhow::Result<()> {
     let migrations_dir = Path::new("dinoco/migrations");
     let migrations_dir_created = !migrations_dir.exists();
     fs::create_dir_all(migrations_dir)?;
+    let models_dir = Path::new(MODELS_FOLDER_PATH);
+    let models_dir_created = !models_dir.exists();
+    fs::create_dir_all(models_dir)?;
 
+    // schema.dinoco configures the databases; the models live in the
+    // database's models folder.
     let mut schema = String::new();
-    schema.push_str("config {\n");
+    schema.push_str(&format!("database {DATABASE_NAME} {{\n"));
     schema.push_str(&format!("    database = \"{database}\"\n"));
     if let Some(connection) = connection {
         schema.push_str(&format!("    connection = \"{connection}\"\n"));
     }
     schema.push_str("    database_url = env(\"DATABASE_URL\")\n");
-    schema.push_str("    read_replicas = []\n");
+    schema.push_str(&format!("    models_folder = \"{MODELS_FOLDER}\"\n"));
     schema.push_str("}\n");
 
     let schema = dinoco_formatter::format_from_raw(&schema)?;
@@ -87,13 +97,16 @@ pub fn run(options: InitOptions) -> anyhow::Result<()> {
     } else {
         ui::info("dinoco/schema.dinoco already exists and was left unchanged.");
     }
+    if models_dir_created {
+        ui::success(format!("Created {MODELS_FOLDER_PATH}/"));
+    }
     if migrations_dir_created {
         ui::success("Created dinoco/migrations/");
     }
 
     ui::heading("Next steps");
     ui::line("1. Set DATABASE_URL in your environment or in a .env file");
-    ui::line("2. Define your models in dinoco/schema.dinoco");
+    ui::line(format!("2. Define your models in {MODELS_FOLDER_PATH}/, in any number of .dinoco files"));
     ui::line("3. Run `dinoco migrate generate` to create your first migration");
 
     ui::docs("/docs/orm/guide/introduction");

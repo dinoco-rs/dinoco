@@ -30,14 +30,18 @@ Dinoco is a schema-driven Rust ORM for SQLite, PostgreSQL and MySQL. A `.dinoco`
 │   │                       postgres/replication.rs (logical replication client, pgoutput) and
 │   │                       mysql/binlog.rs (binlog reader) back `dinoco::watch`
 │   ├── dinoco_derives/     Proc macros: Entity, EntityExtend, Extend, DinocoEnum
-│   ├── dinoco_compiler/    `.dinoco` schema parser (parser.rs -> ast.rs) and resolver/validation
-│   ├── dinoco_codegen/     Rust model generation from a compiled schema, transforms
+│   ├── dinoco_compiler/    `.dinoco` schema parser (parser.rs -> ast.rs) and resolver/validation;
+│                           project.rs reads `schema.dinoco` (database/workspace blocks) and each
+│                           database's models_folder
+│   ├── dinoco_codegen/     Rust model generation from a compiled schema; transform/ is the syntax tree
+│                           that transforms edit (attribute, ty, item, imp, imports; hand-written parsers
+│                           in scan.rs, no syn) and the DinocoTransformer/Transformer hooks
 │   ├── dinoco_formatter/   Canonical formatter for `.dinoco` files
 │   └── dinoco_cli/         `dinoco` CLI: commands/ (init, migrate, models, seed, reset, review), db.rs
 │                           (migration state, `db reset`), watch.rs (syncs the `@@with_watch_changes`
 │                           setup after migrations), ui.rs, prompt.rs, error.rs, runner.rs (builds
-│                           dinoco/.runner/ to run the project's transform.rs; runs the seed through the
-│                           app crate's tests)
+│                           dinoco/.runner/, which runs each database's transform and the seed with the
+│                           models and the package's dependencies)
 ├── vscode/                 Language server in Rust (server, completion, diagnostics, document,
 │                           workspace) + TypeScript client (src/extension.ts); prebuilt binaries in bin/
 ├── tests/                  `dinoco_tests` crate: integration suites for every crate (see Tests)

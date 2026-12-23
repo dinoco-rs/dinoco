@@ -34,5 +34,4 @@ pub struct Account {
 
     #[dinoco(one_to_many, foreign_key = "account_id", references = "id")]
     pub support_participants: Vec<SupportParticipant>,
-
 }

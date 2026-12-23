@@ -4,7 +4,12 @@ const SCALAR_TYPES: [&str; 7] = ["String", "Boolean", "Integer", "Float", "DateT
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockKind {
+    /// `config { ... }`, removed in v3: indexed only to report it.
     Config,
+    /// `database Name { ... }` in `schema.dinoco`.
+    Database,
+    /// `workspace { ... }` in `schema.dinoco`.
+    Workspace,
     Enum,
     Model,
 }
@@ -71,7 +76,20 @@ pub struct BlockInfo {
     pub body_range: Range,
     pub fields: Vec<FieldInfo>,
     pub attributes: Vec<AttributeInfo>,
+    /// An enum's values.
     pub values: Vec<Symbol>,
+    /// The keys of a `database` or `config` block.
+    pub entries: Vec<Symbol>,
+    /// The workspaces of a `workspace` block.
+    pub workspaces: Vec<WorkspaceInfo>,
+}
+
+/// `dev { database Main }` inside a `workspace` block.
+#[derive(Debug, Clone)]
+pub struct WorkspaceInfo {
+    pub name: Symbol,
+    pub range: Range,
+    pub body_range: Range,
     pub entries: Vec<Symbol>,
 }
 
@@ -157,8 +175,13 @@ impl DocumentIndex {
         })
     }
 
-    pub fn config(&self) -> Option<&BlockInfo> {
-        self.blocks.iter().find(|block| block.kind == BlockKind::Config)
+    /// The workspace of a `workspace` block whose body holds `position`.
+    pub fn workspace_at(&self, position: Position) -> Option<&WorkspaceInfo> {
+        self.block_at(position)
+            .filter(|block| block.kind == BlockKind::Workspace)?
+            .workspaces
+            .iter()
+            .find(|workspace| contains(workspace.body_range, position))
     }
 
     pub fn field_at(&self, position: Position) -> Option<(&BlockInfo, &FieldInfo)> {
@@ -187,7 +210,7 @@ impl DocumentIndex {
         self.declarations()
             .filter_map(|block| match block.kind {
                 BlockKind::Model | BlockKind::Enum => block.name.as_ref().map(|name| name.name.clone()),
-                BlockKind::Config => None,
+                BlockKind::Config | BlockKind::Database | BlockKind::Workspace => None,
             })
             .collect()
     }
@@ -300,10 +323,6 @@ impl DocumentIndex {
     pub fn occurrences(&self, target: &ResolvedSymbol) -> Vec<Range> {
         let mut ranges = Vec::new();
 
-        if let ResolvedSymbol::Type(name) = target {
-            ranges.extend(self.import_symbol_occurrences(name));
-        }
-
         for block in &self.blocks {
             if let (ResolvedSymbol::Type(target_name), Some(name)) = (target, &block.name)
                 && name.name == *target_name
@@ -410,29 +429,6 @@ impl DocumentIndex {
                 block.name.as_ref().is_some_and(|symbol| symbol.name == name)
                     && matches!(block.kind, BlockKind::Model | BlockKind::Enum)
             })
-    }
-
-    fn import_symbol_occurrences(&self, name: &str) -> Vec<Range> {
-        let mut occurrences = Vec::new();
-        let mut cursor = 0usize;
-        while cursor < self.tokens.len() {
-            if self.tokens[cursor].kind != TokenKind::Ident || self.tokens[cursor].text != "import" {
-                cursor += 1;
-                continue;
-            }
-            cursor += 1;
-            if !self.tokens.get(cursor).is_some_and(|token| token.is_symbol("{")) {
-                continue;
-            }
-            cursor += 1;
-            while cursor < self.tokens.len() && !self.tokens[cursor].is_symbol("}") {
-                if self.tokens[cursor].kind == TokenKind::Ident && self.tokens[cursor].text == name {
-                    occurrences.push(self.tokens[cursor].range);
-                }
-                cursor += 1;
-            }
-        }
-        occurrences
     }
 }
 
@@ -598,8 +594,8 @@ fn parse_blocks(tokens: &[Token]) -> Vec<BlockInfo> {
             continue;
         };
         let name_index = match kind {
-            BlockKind::Config => None,
-            BlockKind::Enum | BlockKind::Model => {
+            BlockKind::Config | BlockKind::Workspace => None,
+            BlockKind::Database | BlockKind::Enum | BlockKind::Model => {
                 tokens.get(cursor + 1).filter(|token| token.kind == TokenKind::Ident).map(|_| cursor + 1)
             }
         };
@@ -610,6 +606,8 @@ fn parse_blocks(tokens: &[Token]) -> Vec<BlockInfo> {
         };
         let close = matching_token(tokens, open, "{", "}").unwrap_or(tokens.len().saturating_sub(1));
         let body_end = close.max(open + 1);
+        let workspaces =
+            if kind == BlockKind::Workspace { parse_workspaces(tokens, open + 1, body_end) } else { Vec::new() };
         let (fields, attributes, values, entries) = match kind {
             BlockKind::Model => (
                 parse_fields(tokens, open + 1, body_end),
@@ -618,7 +616,10 @@ fn parse_blocks(tokens: &[Token]) -> Vec<BlockInfo> {
                 Vec::new(),
             ),
             BlockKind::Enum => (Vec::new(), Vec::new(), parse_enum_values(tokens, open + 1, body_end), Vec::new()),
-            BlockKind::Config => (Vec::new(), Vec::new(), Vec::new(), parse_config_entries(tokens, open + 1, body_end)),
+            BlockKind::Config | BlockKind::Database => {
+                (Vec::new(), Vec::new(), Vec::new(), parse_config_entries(tokens, open + 1, body_end))
+            }
+            BlockKind::Workspace => (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
         };
 
         blocks.push(BlockInfo {
@@ -630,6 +631,7 @@ fn parse_blocks(tokens: &[Token]) -> Vec<BlockInfo> {
             attributes,
             values,
             entries,
+            workspaces,
         });
         cursor = close.saturating_add(1);
     }
@@ -726,6 +728,8 @@ fn block_kind(token: &Token) -> Option<BlockKind> {
     }
     match token.text.as_str() {
         "config" => Some(BlockKind::Config),
+        "database" => Some(BlockKind::Database),
+        "workspace" => Some(BlockKind::Workspace),
         "enum" => Some(BlockKind::Enum),
         "model" => Some(BlockKind::Model),
         _ => None,
@@ -862,28 +866,65 @@ fn parse_enum_values(tokens: &[Token], start: usize, end: usize) -> Vec<Symbol> 
     tokens[start..end].iter().filter(|token| token.kind == TokenKind::Ident).map(Token::as_value_symbol).collect()
 }
 
+/// The keys of `key = value` entries; the `=` is optional, as in
+/// `fallback Replica`. A value is one token, an `env(...)` call, or a
+/// bracketed array or object.
 fn parse_config_entries(tokens: &[Token], start: usize, end: usize) -> Vec<Symbol> {
     let mut entries = Vec::new();
-    let mut depth = 0i32;
-
-    for index in start..end {
-        if matches!(tokens[index].text.as_str(), "[" | "(") {
-            depth += 1;
+    let mut cursor = start;
+    while cursor < end {
+        if tokens[cursor].kind != TokenKind::Ident {
+            cursor += 1;
             continue;
         }
-        if matches!(tokens[index].text.as_str(), "]" | ")") {
-            depth -= 1;
-            continue;
+        entries.push(tokens[cursor].as_value_symbol());
+        cursor += 1;
+        if cursor < end && tokens[cursor].is_symbol("=") {
+            cursor += 1;
         }
-        if depth == 0
-            && tokens[index].kind == TokenKind::Ident
-            && tokens.get(index + 1).is_some_and(|token| token.is_symbol("="))
-        {
-            entries.push(tokens[index].as_value_symbol());
-        }
+        cursor = skip_config_value(tokens, cursor, end);
     }
-
     entries
+}
+
+/// The index after the value starting at `cursor`.
+fn skip_config_value(tokens: &[Token], cursor: usize, end: usize) -> usize {
+    if cursor >= end {
+        return end;
+    }
+    let close = |open: usize, opening: &str, closing: &str| {
+        matching_token(tokens, open, opening, closing).map_or(end, |close| (close + 1).min(end))
+    };
+    match tokens[cursor].text.as_str() {
+        "[" => close(cursor, "[", "]"),
+        "{" => close(cursor, "{", "}"),
+        _ if tokens.get(cursor + 1).is_some_and(|token| token.is_symbol("(")) => close(cursor + 1, "(", ")"),
+        _ => cursor + 1,
+    }
+}
+
+/// The `name { ... }` workspaces of a `workspace` block.
+fn parse_workspaces(tokens: &[Token], start: usize, end: usize) -> Vec<WorkspaceInfo> {
+    let mut workspaces = Vec::new();
+    let mut cursor = start;
+    while cursor + 1 < end {
+        if tokens[cursor].kind != TokenKind::Ident || !tokens[cursor + 1].is_symbol("{") {
+            cursor += 1;
+            continue;
+        }
+        let open = cursor + 1;
+        let close = matching_token(tokens, open, "{", "}").unwrap_or(end).min(end);
+        let body_end = close.max(open + 1);
+        let last = close.min(tokens.len() - 1);
+        workspaces.push(WorkspaceInfo {
+            name: tokens[cursor].as_value_symbol(),
+            range: Range::new(tokens[cursor].range.start, tokens[last].range.end),
+            body_range: Range::new(tokens[open].range.end, tokens[last].range.start),
+            entries: parse_config_entries(tokens, open + 1, body_end),
+        });
+        cursor = close + 1;
+    }
+    workspaces
 }
 
 fn matching_token(tokens: &[Token], open: usize, opening: &str, closing: &str) -> Option<usize> {

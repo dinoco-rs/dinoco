@@ -27,5 +27,4 @@ pub struct SupportMessage {
 
     #[dinoco(many_to_one, foreign_key = "participant_id", references = "id")]
     pub participant: Option<Box<SupportParticipant>>,
-
 }

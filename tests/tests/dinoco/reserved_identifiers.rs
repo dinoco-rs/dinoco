@@ -6,13 +6,14 @@
 
 use std::future::Future;
 
+use dinoco::DinocoClient;
 use dinoco::{
     Entity, EntityExtend, count, delete, delete_many, exists, find_and_update, find_first, find_many, insert_into,
     insert_many, transaction, update, update_many,
 };
 use dinoco_engine::{
-    Backend, DinocoAdapter, DinocoClient, DinocoSqlCompiler, DinocoValue, InsertQuery, MigrationColumnType,
-    MySqlAdapter, PostgresAdapter, SqliteAdapter,
+    Backend, DinocoAdapter, DinocoSqlCompiler, DinocoValue, InsertQuery, MigrationColumnType, MySqlAdapter,
+    PostgresAdapter, SqliteAdapter,
 };
 use dinoco_tests::{column, create_table, drop_table, nullable, primary};
 
@@ -398,8 +399,8 @@ async fn seed(client: &DinocoClient) -> anyhow::Result<()> {
     let link = |group_id: &str, user_id: &str| {
         vec![DinocoValue::String(group_id.to_string()), DinocoValue::String(user_id.to_string())]
     };
-    client
-        .backend
+    client.databases()[0]
+        .backend()
         .insert(InsertQuery {
             table: "_group_to_user",
             fields: vec!["group_id", "user_id"],

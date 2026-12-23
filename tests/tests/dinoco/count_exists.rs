@@ -13,14 +13,15 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use dinoco::DinocoClient;
 use dinoco::{
     Entity, MutationExecutor, ReadExecutor, RelationCount, TransactionContext, TransactionError, count, delete,
     delete_many, exists, find_and_update, find_many, insert_into, insert_many, remove_test_methods, setup_test_methods,
     transaction, transaction_with_error, update, update_many,
 };
 use dinoco_engine::{
-    Backend, DinocoAdapter, DinocoClient, DinocoSqlCompiler, DinocoValue, InsertQuery, MigrationColumnType,
-    MySqlAdapter, PostgresAdapter, SqliteAdapter,
+    Backend, DinocoAdapter, DinocoSqlCompiler, DinocoValue, InsertQuery, MigrationColumnType, MySqlAdapter,
+    PostgresAdapter, SqliteAdapter,
 };
 use dinoco_tests::{column, create_table, drop_table, nullable, primary};
 
@@ -722,7 +723,7 @@ async fn seed(client: &DinocoClient) -> anyhow::Result<()> {
         .values(["sale", "new", "empty"].map(|name| Label::new(name.to_string(), name.to_string())))
         .execute(client)
         .await?;
-    client.backend.insert(links(&[("sale", "p1"), ("new", "p1"), ("sale", "p3")])).await?;
+    client.databases()[0].backend().insert(links(&[("sale", "p1"), ("new", "p1"), ("sale", "p3")])).await?;
 
     let category = |id: &str, parent_id: Option<&str>| {
         let mut category = Category::new(id.to_string());

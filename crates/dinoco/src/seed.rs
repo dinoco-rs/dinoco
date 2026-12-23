@@ -1,65 +1,54 @@
 use std::future::Future;
 
-use dinoco_engine::{Backend, DinocoClient};
+use anyhow::Context;
 
-/// Runs the project's seed for `dinoco seed`, from the test that the generated
-/// `dinoco/mod.rs` declares.
+use crate::connect::connect_backend;
+use crate::{DatabaseClient, DatabaseOptions, DinocoClient};
+
+/// Runs the project's seed for `dinoco seed`, from the binary the Dinoco
+/// runner builds for it in `dinoco/.runner/`.
 ///
-/// `dinoco seed` compiles the application's own crate for its tests, so the
-/// seed sees every item of the crate under `crate::`, and runs only that test,
-/// with the database it resolved for the workspace in `DINOCO_SEED_*`. Without
-/// them, as under a plain `cargo test -- --ignored`, nothing runs.
+/// The CLI passes the databases of the workspace it resolved (see
+/// [`connect`]). The seed runs on the multi-threaded runtime
+/// `#[tokio::main]` builds, so code it calls that uses `block_in_place`, or
+/// waits on tasks it spawned, behaves as it does in the application.
 #[doc(hidden)]
 pub fn __run_seed<F, Fut>(seed: F) -> anyhow::Result<()>
 where
     F: FnOnce(DinocoClient) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
-    let Some(report) = std::env::var_os("DINOCO_SEED_REPORT") else {
-        return Ok(());
-    };
-    // A crate whose library and binaries all include `dinoco/mod.rs` declares
-    // the test once per target; the seed runs only in the first.
-    let report = std::path::PathBuf::from(report);
-    if report.exists() {
-        return Ok(());
-    }
-
-    // The runtime `#[tokio::main]` builds, so application code the seed calls
-    // (`block_in_place`, tasks it waits on) behaves as it does in the app.
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async {
         let client = connect().await?;
         seed(client).await
-    })?;
-    std::fs::write(report, "")?;
-    Ok(())
+    })
 }
 
+/// The client of the seed: `DINOCO_SEED_DATABASES` says how many databases
+/// the workspace runs, and each one, numbered from 0, comes in
+/// `DINOCO_SEED_<n>_NAME`, `DINOCO_SEED_<n>_DATABASE` (`postgresql`, `mysql`
+/// or `sqlite`), `DINOCO_SEED_<n>_CONNECTION` and `DINOCO_SEED_<n>_URL`.
 async fn connect() -> anyhow::Result<DinocoClient> {
-    let var = |name: &str| {
-        std::env::var(name).map_err(|_| anyhow::anyhow!("{name} is not set: run the seed with `dinoco seed`"))
+    let var = |name: String| {
+        std::env::var(&name).map_err(|_| anyhow::anyhow!("{name} is not set: run the seed with `dinoco seed`"))
     };
-    let url = var("DINOCO_SEED_DATABASE_URL")?;
-    let backend = match (var("DINOCO_SEED_DATABASE")?.as_str(), var("DINOCO_SEED_CONNECTION")?.as_str()) {
-        #[cfg(feature = "postgres")]
-        ("postgresql", "pgbouncer") => Backend::PgBouncer(dinoco_engine::PgBouncerAdapter::new(url).await?),
-        #[cfg(feature = "postgres")]
-        ("postgresql", _) => Backend::Postgres(dinoco_engine::PostgresAdapter::direct(url).await?),
-        #[cfg(feature = "mysql")]
-        ("mysql", _) => Backend::Mysql(dinoco_engine::MySqlAdapter::new(url)),
-        #[cfg(feature = "sqlite")]
-        ("sqlite", _) => Backend::Sqlite(
-            <dinoco_engine::SqliteAdapter as dinoco_engine::DinocoAdapter>::new(url)
-                .await
-                .map_err(anyhow::Error::msg)?,
-        ),
-        (database, _) => {
-            let feature = if database == "postgresql" { "postgres" } else { database };
-            anyhow::bail!(
-                "the `{feature}` feature of `dinoco` is not enabled in this crate, so the seed cannot connect"
-            )
-        }
-    };
-    Ok(DinocoClient::new(backend))
+    let count = var("DINOCO_SEED_DATABASES".to_owned())?
+        .parse::<usize>()
+        .context("DINOCO_SEED_DATABASES must be a number: run the seed with `dinoco seed`")?;
+    if count == 0 {
+        anyhow::bail!("DINOCO_SEED_DATABASES is 0: run the seed with `dinoco seed`");
+    }
+
+    let mut databases = Vec::with_capacity(count);
+    for index in 0..count {
+        let name = var(format!("DINOCO_SEED_{index}_NAME"))?;
+        let kind = var(format!("DINOCO_SEED_{index}_DATABASE"))?;
+        let connection = var(format!("DINOCO_SEED_{index}_CONNECTION"))?;
+        let url = var(format!("DINOCO_SEED_{index}_URL"))?;
+        let backend = connect_backend(&name, &kind, &connection, url, DatabaseOptions::default(), false).await?;
+        databases.push(DatabaseClient::new(name, backend));
+    }
+
+    Ok(DinocoClient::from_databases(databases))
 }

@@ -1,5 +1,6 @@
+use dinoco::DinocoClient;
 use dinoco::{Entity, find_first, find_many, insert_into, insert_many};
-use dinoco_engine::{Backend, DinocoAdapter, DinocoClient, MigrationColumnType, MigrationDefault, SqliteAdapter};
+use dinoco_engine::{Backend, DinocoAdapter, MigrationColumnType, MigrationDefault, SqliteAdapter};
 use dinoco_tests::{column, create_table, default, nullable, primary};
 
 #[derive(Debug, Entity)]
@@ -93,7 +94,7 @@ async fn client(name: &str) -> anyhow::Result<(DinocoClient, String)> {
 }
 
 async fn create_user_tables(client: &DinocoClient) -> anyhow::Result<()> {
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("sqlite test") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("sqlite test") };
     create_table(
         adapter,
         "flow_user",

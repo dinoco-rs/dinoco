@@ -6,12 +6,13 @@ use dinoco_engine::{
 };
 use futures_util::TryFutureExt;
 
-use crate::{Field, IncludeLoader, IntoIncludeLoader, ReadExecutor, load_includes, single_field};
+use crate::{Field, IncludeLoader, IntoIncludeLoader, ReadExecutor, Route, find_rows, load_includes, single_field};
 
 pub struct FindFirst<M, S = M> {
     query: FindQuery,
     includes: Vec<Box<dyn IncludeLoader<S>>>,
     read_primary: bool,
+    fallback: bool,
     complex_where: bool,
 
     select_marker: PhantomData<S>,
@@ -64,6 +65,7 @@ where
             query: self.query,
             includes: Vec::new(),
             read_primary: self.read_primary,
+            fallback: self.fallback,
             complex_where: self.complex_where,
             select_marker: PhantomData,
             marker: PhantomData,
@@ -85,6 +87,15 @@ where
         self
     }
 
+    /// Lets this query move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+
+        self
+    }
+
     /// Projects onto a single column instead of a full row.
     ///
     /// Unlike `.select(...)`, which still builds a row-model struct, this
@@ -99,7 +110,7 @@ where
         let mut query = self.query;
         query.fields = single_field(name, M::FIELDS);
 
-        PluckFirst { query, read_primary: self.read_primary, marker: PhantomData }
+        PluckFirst { query, read_primary: self.read_primary, fallback: self.fallback, marker: PhantomData }
     }
 
     /// Applies a post-query mapping to the row, if one was found.
@@ -120,11 +131,10 @@ where
     where
         C: ReadExecutor,
     {
-        let Self { query, includes, read_primary, .. } = self;
+        let Self { query, includes, read_primary, fallback, .. } = self;
 
         async move {
-            let target = client.read_target(read_primary)?;
-            let mut rows = target.query::<S>(query).await?;
+            let (target, mut rows) = find_rows::<_, S>(&client, Route::of::<M>(fallback), read_primary, query).await?;
 
             load_includes(includes, &target, &mut rows).await?;
 
@@ -136,6 +146,7 @@ where
 pub struct PluckFirst<M, T> {
     query: FindQuery,
     read_primary: bool,
+    fallback: bool,
     marker: PhantomData<fn() -> (M, T)>,
 }
 
@@ -160,15 +171,24 @@ where
         self
     }
 
+    /// Lets this query move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+
+        self
+    }
+
     pub fn execute<C>(self, client: C) -> impl Future<Output = anyhow::Result<Option<T>>>
     where
         C: ReadExecutor,
     {
-        let Self { query, read_primary, .. } = self;
+        let Self { query, read_primary, fallback, .. } = self;
 
         async move {
-            let target = client.read_target(read_primary)?;
-            let rows = target.query::<PluckValue<T>>(query).await?;
+            let (_, rows) =
+                find_rows::<_, PluckValue<T>>(&client, Route::of::<M>(fallback), read_primary, query).await?;
 
             Ok(rows.into_iter().next().map(|value| value.0))
         }
@@ -201,6 +221,7 @@ pub fn find_first<M: DinocoEntity + DinocoRowModel>() -> FindFirst<M> {
         query: FindQuery::new(M::FIELDS, M::TABLE_NAME, 1, -1),
         includes: Vec::new(),
         read_primary: false,
+        fallback: false,
         complex_where: false,
         select_marker: PhantomData,
         marker: PhantomData,

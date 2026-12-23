@@ -1,13 +1,14 @@
 use std::path::Path;
 
 use crate::error::CliError;
-use crate::schema::{read_schema_for_workspace, runtime_config};
+use crate::schema::{Questions, select_target};
 use crate::ui;
 
-const WORKSPACE_QUESTION: &str = "Which workspace do you want to seed?";
+const QUESTIONS: Questions =
+    Questions { workspace: "Which workspace do you want to seed?", database: None, schema: None };
 
-/// `dinoco seed`: runs the project's seed against the database of the
-/// workspace.
+/// `dinoco seed`: runs the project's seed with a client for every database
+/// of the workspace.
 pub async fn run(workspace: Option<String>) -> anyhow::Result<()> {
     let [file, directory] = dinoco_codegen::SEED_PATHS;
     let seed = match (Path::new(file).is_file(), Path::new(directory).is_file()) {
@@ -28,31 +29,45 @@ pub async fn run(workspace: Option<String>) -> anyhow::Result<()> {
                 .into());
         }
     };
-    // Modules generated before 2.2.2 declare the seed without the test it runs in.
-    let declared = std::fs::read_to_string("dinoco/mod.rs")
-        .is_ok_and(|module| module.contains("pub mod seed;") && module.contains(dinoco_codegen::SEED_TEST));
-    if !declared {
+    // The runner builds the seed with the generated `dinoco/mod.rs`, which
+    // declares the models and the seed.
+    let generated = std::fs::read_to_string("dinoco/mod.rs").unwrap_or_default();
+    if !Path::new("dinoco/models/mod.rs").is_file() || generated.is_empty() {
+        return Err(CliError::usage("The models have not been generated yet.")
+            .reason(format!("The seed in {seed} runs with dinoco/mod.rs and dinoco/models/, which do not exist."))
+            .hint("Run `dinoco models generate`, then `dinoco seed` again.")
+            .into());
+    }
+    if !generated.lines().any(|line| line.trim() == "pub mod seed;") {
         return Err(CliError::usage("dinoco/mod.rs does not declare the seed yet.")
-            .reason(format!("The seed in {seed} runs through dinoco/mod.rs, which declares it once regenerated."))
+            .reason(format!("{seed} was created after the models were last generated."))
             .hint("Run `dinoco models generate`, then `dinoco seed` again.")
             .into());
     }
 
-    let (_, schema, workspace) = read_schema_for_workspace(workspace.as_deref(), WORKSPACE_QUESTION)?;
-    let config = runtime_config(&schema)?;
+    let target = select_target(workspace.as_deref(), None, None, QUESTIONS)?;
+    let configs = target
+        .databases
+        .iter()
+        .map(|database| target.runtime_config(&database.name))
+        .collect::<anyhow::Result<Vec<_>>>()?;
     ui::heading("Target");
     let mut fields = Vec::new();
-    if let Some(workspace) = &workspace {
-        fields.push(("Workspace", workspace.clone()));
+    if let Some(workspace) = target.workspace() {
+        fields.push(("Workspace", workspace.to_string()));
     }
-    fields.push(("Database", config.database_label().to_string()));
-    fields.push(("Location", crate::db::redact_database_url(&config.database_url)));
+    for config in &configs {
+        fields.push((
+            "Database",
+            format!("{}  {}", config.title(), crate::db::redact_database_url(&config.database_url)),
+        ));
+    }
     fields.push(("Seed", seed.to_string()));
     ui::fields(&fields);
     ui::blank();
 
-    ui::progress(format!("Running {seed} (building the application's tests)..."));
-    crate::runner::seed(&config)?;
+    ui::progress(format!("Running {seed} (building the Dinoco runner)..."));
+    crate::runner::seed(&configs)?;
     ui::success("Seed applied");
     Ok(())
 }

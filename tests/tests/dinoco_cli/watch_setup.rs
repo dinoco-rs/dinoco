@@ -41,10 +41,8 @@ fn models(account_watched: bool, bank_watched: bool) -> String {
 
 fn write_schema(project: &Path, provider: &str, models: &str) {
     fs::create_dir_all(project.join("dinoco")).expect("dinoco dir");
-    fs::write(
-        project.join("dinoco/schema.dinoco"),
-        format!(
-            "config {{\n    database = \"{provider}\"\n    database_url = env(\"DATABASE_URL\")\n    replication_url = env(\"REPLICATION_DATABASE_URL\")\n}}\n\n{models}"
+    dinoco_tests::write_project(&project.join("dinoco"), format!(
+            "database Main {{\n    database = \"{provider}\"\n    database_url = env(\"DATABASE_URL\")\n    replication_url = env(\"REPLICATION_DATABASE_URL\")\n}}\n\n{models}"
         ),
     )
     .expect("schema");

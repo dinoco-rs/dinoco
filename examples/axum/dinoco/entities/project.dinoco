@@ -1,0 +1,6 @@
+model Project {
+    id       String  @id @default(uuid())
+    name     String
+    archived Boolean @default(false)
+    tasks    Task[]  @relation(fields: [id], references: [project_id])
+}

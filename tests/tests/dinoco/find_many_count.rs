@@ -14,13 +14,14 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use dinoco::DinocoClient;
 use dinoco::{
     Entity, EntityExtend, TransactionContext, find_many, insert_into, insert_many, remove_test_methods,
     setup_test_methods, transaction,
 };
 use dinoco_engine::{
-    Backend, DinocoAdapter, DinocoClient, DinocoSqlCompiler, DinocoValue, InsertQuery, MigrationColumnType,
-    MySqlAdapter, PostgresAdapter, SqliteAdapter,
+    Backend, DinocoAdapter, DinocoSqlCompiler, DinocoValue, InsertQuery, MigrationColumnType, MySqlAdapter,
+    PostgresAdapter, SqliteAdapter,
 };
 use dinoco_tests::{column, create_table, drop_table, nullable, primary};
 
@@ -736,8 +737,8 @@ async fn seed(client: &DinocoClient) -> anyhow::Result<()> {
     let link = |tag_id: &str, transaction_id: &str| {
         vec![DinocoValue::String(tag_id.to_string()), DinocoValue::String(transaction_id.to_string())]
     };
-    client
-        .backend
+    client.databases()[0]
+        .backend()
         .insert(InsertQuery {
             table: "_fc_tag_to_fc_transaction",
             fields: vec!["tag_id", "transaction_id"],

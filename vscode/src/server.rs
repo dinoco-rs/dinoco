@@ -8,10 +8,9 @@ use tower_lsp_server::ls_types::*;
 use tower_lsp_server::{Client, LanguageServer};
 
 use crate::completion;
-use crate::completion::ImportCompletionContext;
-use crate::diagnostics::{self, CODE_MISSING_CONFIG, CODE_MISSING_DATABASE_URL, CODE_UNKNOWN_TYPE};
+use crate::diagnostics::{self, CODE_MISSING_DATABASE, CODE_UNKNOWN_TYPE};
 use crate::document::{BlockKind, DocumentIndex, ResolvedSymbol, scalar_types};
-use crate::workspace::{ImportGraph, SchemaFile, WorkspaceCache, canonical_path, import_path_suggestions};
+use crate::workspace::{SchemaFile, SchemaGraph, WorkspaceCache, canonical_path};
 
 #[derive(Debug, Clone)]
 struct DocumentState {
@@ -56,21 +55,29 @@ impl DinocoLanguageServer {
 
     async fn update_document(&self, uri: Uri, text: String, version: i32) {
         let state = DocumentState::new(text, version);
-        let diagnostics = if is_main_schema(&uri) {
-            diagnostics::analyze(state.text(), state.index())
-        } else {
-            diagnostics::analyze_imported(state.text(), state.index())
-        };
         if let Ok(mut documents) = self.documents.write() {
-            documents.insert(uri.clone(), state);
+            documents.insert(uri.clone(), state.clone());
         }
         if let Some(path) = uri.to_file_path().map(|path| path.into_owned())
             && let Ok(mut workspace) = self.workspace.write()
         {
             workspace.invalidate(&path);
         }
+        let diagnostics = self.document_diagnostics(&uri, &state);
         self.client.publish_diagnostics(uri.clone(), diagnostics, Some(version)).await;
-        self.validate_project_imports(&uri).await;
+        self.validate_project(&uri).await;
+    }
+
+    /// `schema.dinoco` checks its databases; a models file, its models with
+    /// the types of the rest of its folder.
+    fn document_diagnostics(&self, uri: &Uri, state: &DocumentState) -> Vec<Diagnostic> {
+        if is_main_schema(uri) {
+            let root = uri.to_file_path().and_then(|path| path.parent().map(Path::to_path_buf));
+            diagnostics::analyze_schema(state.text(), state.index(), root.as_deref())
+        } else {
+            let (index, _) = self.semantic_index(uri, state);
+            diagnostics::analyze_models(state.text(), &index)
+        }
     }
 
     fn hover_for(&self, state: &DocumentState, index: &DocumentIndex, position: Position) -> Option<Hover> {
@@ -98,7 +105,7 @@ impl DinocoLanguageServer {
     fn quick_fixes(
         &self,
         uri: &Uri,
-        state: &DocumentState,
+        _state: &DocumentState,
         index: &DocumentIndex,
         params: &CodeActionParams,
     ) -> Vec<CodeActionOrCommand> {
@@ -108,13 +115,9 @@ impl DinocoLanguageServer {
                 continue;
             };
             let edit = match code.as_str() {
-                CODE_MISSING_CONFIG => Some(TextEdit {
+                CODE_MISSING_DATABASE => Some(TextEdit {
                     range: Range::new(Position::new(0, 0), Position::new(0, 0)),
-                    new_text: "config {\n    database = \"postgresql\"\n    database_url = env(\"DATABASE_URL\")\n    read_replicas = []\n}\n\n".to_string(),
-                }),
-                CODE_MISSING_DATABASE_URL => state.index().config().map(|config| TextEdit {
-                    range: Range::new(config.body_range.start, config.body_range.start),
-                    new_text: "\n    database_url = env(\"DATABASE_URL\")".to_string(),
+                    new_text: "database Main {\n    database      = \"postgresql\"\n    database_url  = env(\"DATABASE_URL\")\n    models_folder = \"entities\"\n}\n\n".to_string(),
                 }),
                 CODE_UNKNOWN_TYPE => unknown_type_fix(index, item),
                 _ => None,
@@ -123,8 +126,7 @@ impl DinocoLanguageServer {
                 continue;
             };
             let title = match code.as_str() {
-                CODE_MISSING_CONFIG => "Add Dinoco config block".to_string(),
-                CODE_MISSING_DATABASE_URL => "Add environment-backed database URL".to_string(),
+                CODE_MISSING_DATABASE => "Add a database block".to_string(),
                 CODE_UNKNOWN_TYPE => format!("Replace with `{}`", edit.new_text),
                 _ => continue,
             };
@@ -158,54 +160,19 @@ impl DinocoLanguageServer {
             .unwrap_or_default()
     }
 
-    fn import_graph(&self, uri: &Uri) -> Option<(PathBuf, ImportGraph)> {
+    fn graph(&self, uri: &Uri) -> Option<(PathBuf, SchemaGraph)> {
         let path = canonical_path(&uri.to_file_path().map(|path| path.into_owned())?)?;
         let overlays = self.overlays();
         let graph = self.workspace.write().ok()?.load_graph(&path, &overlays);
         Some((path, graph))
     }
 
-    fn project_import_graph(&self, uri: &Uri) -> Option<(PathBuf, ImportGraph)> {
-        let path = canonical_path(&uri.to_file_path().map(|path| path.into_owned())?)?;
-        let root = self.project_root(&path)?;
-        let overlays = self.overlays();
-        let mut workspace = self.workspace.write().ok()?;
-        let mut graph = workspace.load_graph(&root, &overlays);
-        if !graph.files.contains_key(&path) {
-            graph = workspace.load_graph(&path, &overlays);
-        }
-        Some((path, graph))
-    }
-
-    fn semantic_index(&self, uri: &Uri, state: &DocumentState) -> (DocumentIndex, Option<(PathBuf, ImportGraph)>) {
-        let Some((path, graph)) = self.import_graph(uri) else {
+    fn semantic_index(&self, uri: &Uri, state: &DocumentState) -> (DocumentIndex, Option<(PathBuf, SchemaGraph)>) {
+        let Some((path, graph)) = self.graph(uri) else {
             return (state.index().clone(), None);
         };
         let index = state.index().with_external_declarations(graph.visible_declarations(&path));
         (index, Some((path, graph)))
-    }
-
-    fn import_completion(
-        &self,
-        uri: &Uri,
-        _state: &DocumentState,
-        context: ImportCompletionContext,
-    ) -> Option<CompletionResponse> {
-        let current = uri.to_file_path().map(|path| path.into_owned())?;
-        match context {
-            ImportCompletionContext::Symbols { path: Some(import_path) } => {
-                if Path::new(&import_path).extension().and_then(|extension| extension.to_str()) != Some("dinoco") {
-                    return Some(CompletionResponse::Array(Vec::new()));
-                }
-                let overlays = self.overlays();
-                let (_, target) = self.workspace.write().ok()?.load_import_target(&current, &import_path, &overlays)?;
-                Some(completion::import_symbol_completions(&target.index))
-            }
-            ImportCompletionContext::Symbols { path: None } => Some(CompletionResponse::Array(Vec::new())),
-            ImportCompletionContext::Path { fragment, replace, quoted } => {
-                Some(completion::import_path_completions(import_path_suggestions(&current, &fragment), replace, quoted))
-            }
-        }
     }
 
     fn project_root(&self, file: &Path) -> Option<PathBuf> {
@@ -215,13 +182,7 @@ impl DinocoLanguageServer {
         if let Some(root) = self.workspace.read().ok()?.known_root_for(file) {
             return Some(root);
         }
-        for directory in file.parent()?.ancestors() {
-            let candidate = directory.join("schema.dinoco");
-            if candidate.is_file() {
-                return canonical_path(&candidate);
-            }
-        }
-        None
+        crate::workspace::project_root(file)
     }
 
     async fn validate_project_on_save(&self, uri: &Uri) {
@@ -239,11 +200,11 @@ impl DinocoLanguageServer {
             Ok(mut workspace) => workspace.load_graph(&root, &overlays),
             Err(_) => return,
         };
-        let compile_error = dinoco_compiler::compile_file(&root).err();
+        let compile_error = project_compile_error(&root);
         self.publish_project_diagnostics(&root, graph, compile_error).await;
     }
 
-    async fn validate_project_imports(&self, uri: &Uri) {
+    async fn validate_project(&self, uri: &Uri) {
         let Some(path) = uri.to_file_path().map(|path| path.into_owned()) else {
             return;
         };
@@ -261,7 +222,7 @@ impl DinocoLanguageServer {
     async fn publish_project_diagnostics(
         &self,
         root: &Path,
-        graph: ImportGraph,
+        graph: SchemaGraph,
         compile_error: Option<dinoco_compiler::CompileError>,
     ) {
         let mut files = graph.files.keys().filter_map(Uri::from_file_path).collect::<HashSet<_>>();
@@ -285,16 +246,14 @@ impl DinocoLanguageServer {
             let canonical = uri.to_file_path().map(|path| path.into_owned()).and_then(|path| canonical_path(&path));
             let graph_file = canonical.as_ref().and_then(|path| graph.files.get(path).cloned());
             let file = state.as_ref().map(|state| state.file.clone()).or(graph_file);
-            let mut diagnostics = file.as_ref().map_or_else(Vec::new, |file| {
-                if canonical.as_deref() == Some(root) {
-                    diagnostics::analyze(&file.source, &file.index)
-                } else {
-                    diagnostics::analyze_imported(&file.source, &file.index)
+            let mut diagnostics = file.as_ref().map_or_else(Vec::new, |file| match canonical.as_deref() {
+                Some(path) if path == root => diagnostics::analyze_schema(&file.source, &file.index, root.parent()),
+                Some(path) => {
+                    let index = file.index.with_external_declarations(graph.visible_declarations(path));
+                    diagnostics::analyze_models(&file.source, &index)
                 }
+                None => diagnostics::analyze_models(&file.source, &file.index),
             });
-            if let (Some(path), Some(file)) = (canonical.as_deref(), file.as_deref()) {
-                diagnostics.extend(import_diagnostics(path, file, &graph));
-            }
             if let Some((target, diagnostic)) = &project_diagnostic
                 && target == &uri
                 && !diagnostics.iter().any(|item| item.message == diagnostic.message)
@@ -354,83 +313,17 @@ impl DinocoLanguageServer {
 }
 
 #[doc(hidden)]
-pub fn import_diagnostics(path: &Path, file: &SchemaFile, graph: &ImportGraph) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
-    for import in file.imports() {
-        let invalid_path_message = if import.path.trim().is_empty() {
-            Some("Import path cannot be empty".to_string())
-        } else if Path::new(&import.path).is_absolute() {
-            Some("Import paths must be relative to the declaring file".to_string())
-        } else if Path::new(&import.path).extension().and_then(|extension| extension.to_str()) != Some("dinoco") {
-            Some("Imported schema paths must end in `.dinoco`".to_string())
-        } else {
-            None
-        };
-        if let Some(message) = invalid_path_message {
-            diagnostics.push(Diagnostic {
-                range: import_value_range(&file.source, &import.path, &import.path),
-                severity: Some(DiagnosticSeverity::ERROR),
-                code: Some(NumberOrString::String("dinoco.invalidImportPath".to_string())),
-                source: Some("dinoco".to_string()),
-                message,
-                ..Diagnostic::default()
-            });
-            continue;
-        }
-        let Some(target_path) = crate::workspace::resolve_import_path(path, &import.path) else {
-            diagnostics.push(Diagnostic {
-                range: import_value_range(&file.source, &import.path, &import.path),
-                severity: Some(DiagnosticSeverity::ERROR),
-                code: Some(NumberOrString::String("dinoco.importFileNotFound".to_string())),
-                source: Some("dinoco".to_string()),
-                message: format!("Import file `{}` was not found.", import.path),
-                ..Diagnostic::default()
-            });
-            continue;
-        };
-        let Some(target) = graph.files.get(&target_path) else {
-            continue;
-        };
-        for symbol in &import.symbols {
-            let exists = target.index.blocks.iter().any(|block| {
-                matches!(block.kind, BlockKind::Model | BlockKind::Enum)
-                    && block.name.as_ref().is_some_and(|name| name.name == *symbol)
-            });
-            if !exists {
-                diagnostics.push(Diagnostic {
-                    range: import_value_range(&file.source, &import.path, symbol),
-                    severity: Some(DiagnosticSeverity::ERROR),
-                    code: Some(NumberOrString::String("dinoco.importSymbolNotFound".to_string())),
-                    source: Some("dinoco".to_string()),
-                    message: format!("Imported symbol `{symbol}` was not found in `{}`.", import.path),
-                    ..Diagnostic::default()
-                });
-            }
-        }
-    }
-    diagnostics
-}
-
-fn import_value_range(source: &str, import_path: &str, value: &str) -> Range {
-    let quoted_path = format!("\"{import_path}\"");
-    let path_offset = source.find(&quoted_path).map(|offset| offset + 1);
-    let offset = if value == import_path {
-        path_offset
-    } else {
-        path_offset.and_then(|path_offset| {
-            let import_start = source[..path_offset].rfind("import").unwrap_or_default();
-            source[import_start..path_offset].find(value).map(|offset| import_start + offset)
-        })
+/// The first error of the project the CLI would report: `schema.dinoco`,
+/// then the models of each database.
+fn project_compile_error(root: &Path) -> Option<dinoco_compiler::CompileError> {
+    let project = match dinoco_compiler::compile_project(root) {
+        Ok(project) => project,
+        Err(error) => return Some(error),
     };
-    let Some(offset) = offset.or_else(|| source.find(value)) else {
-        return Range::default();
-    };
-    let prefix = &source[..offset];
-    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() as u32;
-    let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
-    let character = source[line_start..offset].encode_utf16().count() as u32;
-    let start = Position::new(line, character);
-    Range::new(start, Position::new(line, character + value.encode_utf16().count() as u32))
+    project
+        .databases()
+        .filter(|database| !project.is_fallback(&database.name))
+        .find_map(|database| project.compile_database(&database.name).err())
 }
 
 #[doc(hidden)]
@@ -455,7 +348,7 @@ pub fn format_document_source(
 #[doc(hidden)]
 pub fn compile_error_diagnostic(
     root: &Path,
-    graph: &ImportGraph,
+    graph: &SchemaGraph,
     error: dinoco_compiler::CompileError,
 ) -> Option<(Uri, Diagnostic)> {
     let path = diagnostic_path(root, error.file.as_deref());
@@ -501,26 +394,8 @@ pub fn compile_error_diagnostic(
 }
 
 fn compiler_error_range(source: &str, error: &dinoco_compiler::CompileError) -> Range {
-    let fallback = compiler_position(source, error.line, error.column);
-    let target = error
-        .message
-        .strip_prefix("Imported symbol `")
-        .and_then(|message| message.split('`').next())
-        .or_else(|| error.message.strip_prefix("Imported schema `").and_then(|message| message.split('`').next()));
-    let target =
-        target.or_else(|| error.message.strip_prefix("Import file `").and_then(|message| message.split('`').next()));
-    let Some(target) = target else {
-        return Range::new(fallback, Position::new(fallback.line, fallback.character + 1));
-    };
-    let Some(line) = source.lines().nth(error.line.saturating_sub(1)) else {
-        return Range::new(fallback, Position::new(fallback.line, fallback.character + 1));
-    };
-    let Some(byte_column) = line.find(target) else {
-        return Range::new(fallback, Position::new(fallback.line, fallback.character + 1));
-    };
-    let character = line[..byte_column].encode_utf16().count() as u32;
-    let start = Position::new(error.line.saturating_sub(1) as u32, character);
-    Range::new(start, Position::new(start.line, start.character + target.encode_utf16().count() as u32))
+    let start = compiler_position(source, error.line, error.column);
+    Range::new(start, Position::new(start.line, start.character + 1))
 }
 
 fn diagnostic_path(root: &Path, file: Option<&str>) -> PathBuf {
@@ -677,9 +552,6 @@ impl LanguageServer for DinocoLanguageServer {
         let Some(state) = self.document(&uri) else {
             return Ok(None);
         };
-        if let Some(context) = completion::import_completion_context(state.text(), position) {
-            return Ok(self.import_completion(&uri, &state, context));
-        }
         let (index, _) = self.semantic_index(&uri, &state);
         Ok(Some(completion::complete(state.text(), &index, position)))
     }
@@ -735,12 +607,12 @@ impl LanguageServer for DinocoLanguageServer {
         let Some(symbol) = index.resolve_symbol(position) else {
             return Ok(None);
         };
-        let locations = if let Some((current, graph)) = self.project_import_graph(&uri) {
+        let locations = if let Some((current, graph)) = self.graph(&uri) {
             let definition = graph.definition(&current, &symbol).map(|(path, range)| (path.to_path_buf(), range));
             graph
-                .files
-                .iter()
-                .filter_map(|(path, file)| Some((Uri::from_file_path(path)?, path, file)))
+                .scope(&current)
+                .into_iter()
+                .filter_map(|path| Some((Uri::from_file_path(path)?, path, graph.files.get(path)?)))
                 .flat_map(|(item_uri, path, file)| {
                     let definition = definition.clone();
                     file.index
@@ -815,11 +687,12 @@ impl LanguageServer for DinocoLanguageServer {
         let Some(symbol) = index.resolve_symbol(position) else {
             return Ok(None);
         };
-        let changes = if let Some((_, graph)) = self.project_import_graph(&uri) {
+        let changes = if let Some((current, graph)) = self.graph(&uri) {
             graph
-                .files
-                .iter()
-                .filter_map(|(path, file)| {
+                .scope(&current)
+                .into_iter()
+                .filter_map(|path| {
+                    let file = graph.files.get(path)?;
                     let edits = file
                         .index
                         .occurrences(&symbol)
@@ -992,8 +865,19 @@ pub fn semantic_token_spans(index: &DocumentIndex) -> Vec<(Range, u32, u32)> {
             }
         }
 
-        if block.kind == BlockKind::Config {
+        if matches!(block.kind, BlockKind::Config | BlockKind::Database) {
             for entry in &block.entries {
+                spans.push((entry.range, SEMANTIC_TOKEN_PROPERTY, 0));
+            }
+        }
+        if block.kind == BlockKind::Database
+            && let Some(name) = &block.name
+        {
+            spans.push((name.range, SEMANTIC_TOKEN_TYPE, SEMANTIC_MODIFIER_DECLARATION));
+        }
+        for workspace in &block.workspaces {
+            spans.push((workspace.name.range, SEMANTIC_TOKEN_TYPE, SEMANTIC_MODIFIER_DECLARATION));
+            for entry in &workspace.entries {
                 spans.push((entry.range, SEMANTIC_TOKEN_PROPERTY, 0));
             }
         }
@@ -1067,24 +951,58 @@ fn hover_resolved_symbol(index: &DocumentIndex, symbol: &ResolvedSymbol) -> Opti
 
 #[allow(deprecated)]
 fn document_symbol(block: &crate::document::BlockInfo) -> DocumentSymbol {
+    let keys = |entries: &[crate::document::Symbol]| {
+        entries
+            .iter()
+            .map(|entry| DocumentSymbol {
+                name: entry.name.clone(),
+                detail: None,
+                kind: SymbolKind::KEY,
+                tags: None,
+                deprecated: None,
+                range: entry.range,
+                selection_range: entry.range,
+                children: None,
+            })
+            .collect::<Vec<_>>()
+    };
     let (name, selection_range, kind, detail, children) = match block.kind {
         BlockKind::Config => (
             "config".to_string(),
             Range::new(block.range.start, block.body_range.start),
             SymbolKind::OBJECT,
-            Some("Dinoco configuration".to_string()),
+            Some("Removed in v3".to_string()),
+            keys(&block.entries),
+        ),
+        BlockKind::Database => match &block.name {
+            Some(name) => {
+                (name.name.clone(), name.range, SymbolKind::MODULE, Some("database".to_string()), keys(&block.entries))
+            }
+            None => (
+                "database".to_string(),
+                Range::new(block.range.start, block.body_range.start),
+                SymbolKind::MODULE,
+                None,
+                keys(&block.entries),
+            ),
+        },
+        BlockKind::Workspace => (
+            "workspace".to_string(),
+            Range::new(block.range.start, block.body_range.start),
+            SymbolKind::NAMESPACE,
+            Some(format!("{} workspaces", block.workspaces.len())),
             block
-                .entries
+                .workspaces
                 .iter()
-                .map(|entry| DocumentSymbol {
-                    name: entry.name.clone(),
+                .map(|workspace| DocumentSymbol {
+                    name: workspace.name.name.clone(),
                     detail: None,
-                    kind: SymbolKind::KEY,
+                    kind: SymbolKind::OBJECT,
                     tags: None,
                     deprecated: None,
-                    range: entry.range,
-                    selection_range: entry.range,
-                    children: None,
+                    range: workspace.range,
+                    selection_range: workspace.name.range,
+                    children: Some(keys(&workspace.entries)),
                 })
                 .collect(),
         ),
@@ -1186,6 +1104,8 @@ pub fn edit_distance(left: &str, right: &str) -> usize {
 fn block_kind_name(kind: BlockKind) -> &'static str {
     match kind {
         BlockKind::Config => "config",
+        BlockKind::Database => "database",
+        BlockKind::Workspace => "workspace",
         BlockKind::Enum => "enum",
         BlockKind::Model => "model",
     }
@@ -1214,7 +1134,11 @@ fn keyword_description(name: &str) -> Option<&'static str> {
     match name {
         "model" => Some("Defines a persisted database model and its relations."),
         "enum" => Some("Defines a database enum and generates a matching Rust enum."),
-        "config" => Some("Configures the database adapter, primary URL, replicas, and ID generation."),
+        "config" => Some("Removed in v3: declare each database in a `database Name { ... }` block of schema.dinoco."),
+        "workspace" => Some(
+            "Lists the environments of the project and the databases each one runs: `dev { database Main }`, or \
+             `with_multi_database true` with `databases [Main, Billing]`.",
+        ),
         _ => None,
     }
 }
@@ -1247,14 +1171,16 @@ fn attribute_description(name: &str) -> Option<&'static str> {
         "table_name" => Some("`@@table_name(\"...\")` maps the model to a database table name."),
         "with_watch_changes" => Some(
             "`@@with_watch_changes` lets `dinoco::watch` stream the model's changes from the database log (the \
-             PostgreSQL WAL or the MySQL binlog). Requires `replication_url` in the config block.",
+             PostgreSQL WAL or the MySQL binlog). Requires `replication_url` in the model's database block.",
         ),
         "default" => Some("`@default(...)` supplies a literal, enum, or generated default value."),
         "relation" => {
             Some("`@relation(...)` defines foreign keys, references, relation names, and referential actions.")
         }
         "uuid" => Some("`uuid()` generates a UUID value in the Dinoco library."),
-        "snowflake" => Some("`snowflake()` generates a distributed Snowflake ID using `snowflake_node_id`."),
+        "snowflake" => {
+            Some("`snowflake()` generates a distributed Snowflake ID; the database declares `snowflake_node_id`.")
+        }
         "autoincrement" => Some("`autoincrement()` delegates integer ID generation to the database."),
         "now" => Some("`now()` uses the current date or UTC timestamp."),
         "Cascade" => Some("Propagates the referenced update or deletion to related rows."),
@@ -1268,15 +1194,33 @@ fn attribute_description(name: &str) -> Option<&'static str> {
 
 fn config_description(name: &str) -> Option<&'static str> {
     match name {
-        "database" => Some("Selects `postgresql`, `mysql`, or `sqlite`."),
-        "connection" => Some("Selects PostgreSQL `direct` or `pgbouncer` connection behavior."),
-        "database_url" => Some("Primary database URL. It must be loaded through `env(...)`."),
-        "read_replicas" => Some("Optional environment-backed URLs used in round-robin reads."),
-        "imports" => Some("Imports every declaration from schema files listed by the main `schema.dinoco`."),
+        "database" => Some(
+            "In schema.dinoco, `database Name { ... }` declares a database. Inside it, `database` is its engine: \
+             `postgresql`, `mysql`, or `sqlite`. In a workspace, `database Name` is the one database it runs.",
+        ),
+        "connection" => Some("PostgreSQL only: `direct` (the default) or `pgbouncer`."),
+        "database_url" => Some("The database's URL, read from an environment variable with `env(...)`."),
+        "replication_url" => Some("URL of a replication user, for `dinoco::watch` on PostgreSQL and MySQL."),
+        "read_replicas" => Some("Read replicas, each `{ database_url = env(...) }`, read in round robin."),
+        "prefix" => Some(
+            "Prefix of the database's generated Rust names in a multi-database workspace: `billing` makes \
+             `Invoice` `BillingInvoice`. Models every database declares alike keep their names.",
+        ),
+        "models_folder" => Some(
+            "The folder, relative to dinoco/, whose `.dinoco` files hold the database's models and enums. Its \
+             files share one scope.",
+        ),
+        "fallback" => Some(
+            "The database that takes over when this one can't be reached: it uses this database's models and \
+             receives its migrations.",
+        ),
+        "transform" => {
+            Some("`{ file_name = \"...\" }`: the transform of the database's generated code, relative to dinoco/.")
+        }
+        "file_name" => Some("The transform's file, relative to dinoco/."),
         "snowflake_node_id" => Some("Environment-backed node ID required by `snowflake()`."),
-        "with_logger" => Some("Enables SQL query logging when set to `true`. Defaults to `false`."),
-        "min_connection" => Some("Minimum PostgreSQL Direct pool size. Defaults to `2`."),
-        "max_connection" => Some("Maximum PostgreSQL Direct pool size. Defaults to `10`."),
+        "with_multi_database" => Some("`with_multi_database true` lets a workspace run the databases in `databases`."),
+        "databases" => Some("The databases of a multi-database workspace, in order."),
         "env" => Some("Reads a configuration value from an environment variable."),
         _ => None,
     }

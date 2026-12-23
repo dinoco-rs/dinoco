@@ -1,12 +1,13 @@
+use dinoco::DinocoClient;
 use dinoco::{
     Entity, EntityExtend, TransactionError, count, find_first, find_many, insert_into, insert_many, transaction,
     transaction_with_error, update,
 };
 use dinoco_engine::{
-    Backend, CreateIndexMigration, CreateTableMigration, DinocoAdapter, DinocoClient, DinocoSqlCompiler, DinocoValue,
-    FindWhere, MigrationColumn, MigrationColumnType, MigrationDefault, MigrationForeignKey, MigrationIndex,
-    MigrationIndexKind, MySqlAdapter, PostgresAdapter, ReferentialAction, SingleIdRow, SqliteAdapter,
-    TransactionCommand, UpdateOperation, UpdateQuery, UpdateSet,
+    Backend, CreateIndexMigration, CreateTableMigration, DinocoAdapter, DinocoSqlCompiler, DinocoValue, FindWhere,
+    MigrationColumn, MigrationColumnType, MigrationDefault, MigrationForeignKey, MigrationIndex, MigrationIndexKind,
+    MySqlAdapter, PostgresAdapter, ReferentialAction, SingleIdRow, SqliteAdapter, TransactionCommand, UpdateOperation,
+    UpdateQuery, UpdateSet,
 };
 use dinoco_tests::{column, create_table, default, drop_table, nullable, primary};
 
@@ -1151,9 +1152,9 @@ async fn assert_detection_plan(db: dinoco_cli::db::CliDatabase) -> anyhow::Resul
     current.tables.retain(|table| table.name.starts_with("migration_detect_"));
     current.enums.clear();
 
-    let desired = dinoco_compiler::compile(
+    let desired = dinoco_tests::compile_schema(
         r#"
-        config {
+        database Main {
             database = "postgresql"
             database_url = env("DATABASE_URL")
         }

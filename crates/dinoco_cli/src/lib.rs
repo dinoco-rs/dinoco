@@ -39,7 +39,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Create dinoco/schema.dinoco and dinoco/migrations/ in the current directory
+    /// Create dinoco/schema.dinoco, its models folder and dinoco/migrations/ in
+    /// the current directory
     #[command(after_help = "Example:\n  dinoco init --database postgresql --connection direct")]
     Init(InitArgs),
 
@@ -51,8 +52,8 @@ enum Commands {
     #[command(subcommand)]
     Models(ModelsCommands),
 
-    /// Run dinoco/seed.rs (or dinoco/seed/mod.rs) against the database, to
-    /// insert the rows every environment needs
+    /// Run dinoco/seed.rs (or dinoco/seed/mod.rs) against the workspace's
+    /// databases, to insert the rows every environment needs
     #[command(after_help = "Examples:\n  dinoco seed\n  dinoco seed --workspace production")]
     Seed(WorkspaceArgs),
 
@@ -63,10 +64,13 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum DbCommands {
-    /// Delete every table and enum of the database, after confirming twice:
-    /// a yes/no question, then a random 8-digit code to type back
-    #[command(after_help = "Examples:\n  dinoco db reset\n  dinoco db reset --workspace dev")]
-    Reset(WorkspaceArgs),
+    /// Delete every table and enum of the workspace's databases, after
+    /// confirming twice: a yes/no question, then a random 8-digit code to type
+    /// back
+    #[command(
+        after_help = "Examples:\n  dinoco db reset\n  dinoco db reset --workspace dev\n  dinoco db reset --workspace prod --database Billing"
+    )]
+    Reset(TargetArgs),
 }
 
 #[derive(Args)]
@@ -100,16 +104,19 @@ enum MigrateCommands {
     #[command(after_help = MIGRATE_GENERATE_EXAMPLES)]
     Generate(GenerateArgs),
 
-    /// Apply every migration in dinoco/migrations/ that the database has not
-    /// recorded yet
-    #[command(after_help = "Example:\n  dinoco migrate run --workspace production")]
-    Run(WorkspaceArgs),
+    /// Apply every migration in dinoco/migrations/ that the databases have
+    /// not recorded yet; a database's fallback receives its migrations too
+    #[command(
+        after_help = "Examples:\n  dinoco migrate run --workspace production\n  dinoco migrate run --workspace production --database Billing"
+    )]
+    Run(TargetArgs),
 }
 
 const MIGRATE_GENERATE_EXAMPLES: &str = "Examples:
   dinoco migrate generate
   dinoco migrate generate --workspace dev --yes
-  dinoco migrate generate --workspace prod --schema-from dev
+  dinoco migrate generate --workspace prod --database Billing
+  dinoco migrate generate --workspace prod --database Main --schema-from Staging
   dinoco migrate generate --create-only --yes
   dinoco migrate generate --non-interactive --yes --rename user.username=display_name
   dinoco migrate generate --replace-enum-value Status.Processing=Pending --allow-destructive";
@@ -118,7 +125,7 @@ const MIGRATE_GENERATE_EXAMPLES: &str = "Examples:
 enum ModelsCommands {
     /// Regenerate dinoco/mod.rs and dinoco/models/ without touching the database
     #[command(
-        after_help = "Examples:\n  dinoco models generate --workspace dev\n  dinoco models generate --workspace prod --schema-from dev"
+        after_help = "Examples:\n  dinoco models generate --workspace dev\n  dinoco models generate --workspace prod --database Main --schema-from Staging"
     )]
     Generate(ModelsGenerateArgs),
 }
@@ -132,18 +139,30 @@ struct WorkspaceArgs {
 }
 
 #[derive(Args)]
+struct TargetArgs {
+    #[command(flatten)]
+    workspace: WorkspaceArgs,
+
+    /// Only this database of the workspace, by the name of its `database`
+    /// block. Every database of the workspace when left out
+    #[arg(short = 'd', long, value_name = "NAME")]
+    database: Option<String>,
+}
+
+#[derive(Args)]
 struct SchemaFromArgs {
-    /// Use the schema saved for this workspace in
-    /// dinoco/migrations/<NAME>/schema/ instead of dinoco/schema.dinoco. Asked
-    /// for when more than one workspace is defined
-    #[arg(long, value_name = "NAME")]
+    /// Use the models saved for this database in
+    /// dinoco/migrations/<database>/schema/ instead of the models folder.
+    /// Needs workspaces and a single database (see --database); asked for when
+    /// other databases have saved models
+    #[arg(long, value_name = "DATABASE")]
     schema_from: Option<String>,
 }
 
 #[derive(Args)]
 struct ModelsGenerateArgs {
     #[command(flatten)]
-    workspace: WorkspaceArgs,
+    target: TargetArgs,
 
     #[command(flatten)]
     schema: SchemaFromArgs,
@@ -152,7 +171,7 @@ struct ModelsGenerateArgs {
 #[derive(Args)]
 struct GenerateArgs {
     #[command(flatten)]
-    workspace: WorkspaceArgs,
+    target: TargetArgs,
 
     #[command(flatten)]
     schema: SchemaFromArgs,
@@ -232,7 +251,8 @@ pub async fn run() -> anyhow::Result<()> {
         })?,
         Commands::Migrate(MigrateCommands::Generate(args)) => {
             commands::migrate::generate_with(GenerateOptions {
-                workspace: args.workspace.workspace,
+                workspace: args.target.workspace.workspace,
+                database: args.target.database,
                 schema_from: args.schema.schema_from,
                 yes: args.yes,
                 allow_destructive: args.allow_destructive,
@@ -246,12 +266,21 @@ pub async fn run() -> anyhow::Result<()> {
             })
             .await?
         }
-        Commands::Migrate(MigrateCommands::Run(args)) => commands::migrate::run(args.workspace).await?,
+        Commands::Migrate(MigrateCommands::Run(args)) => {
+            commands::migrate::run_with(args.workspace.workspace, args.database).await?
+        }
         Commands::Models(ModelsCommands::Generate(args)) => {
-            commands::models::generate_with(args.workspace.workspace, args.schema.schema_from).await?
+            commands::models::generate_with(
+                args.target.workspace.workspace,
+                args.target.database,
+                args.schema.schema_from,
+            )
+            .await?
         }
         Commands::Seed(args) => commands::seed::run(args.workspace).await?,
-        Commands::Db(DbCommands::Reset(args)) => commands::reset::run(args.workspace).await?,
+        Commands::Db(DbCommands::Reset(args)) => {
+            commands::reset::run_with(args.workspace.workspace, args.database).await?
+        }
     }
 
     Ok(())

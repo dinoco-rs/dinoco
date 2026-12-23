@@ -34,5 +34,4 @@ pub struct BackgroundJob {
 
     #[dinoco(one_to_many, foreign_key = "background_job_id", references = "id")]
     pub payment_links: Vec<PaymentLink>,
-
 }

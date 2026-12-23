@@ -6,8 +6,9 @@
 //! `business.access[*].office` targets the exact same table, and every other
 //! sibling relation must keep its own data.
 
+use dinoco::DinocoClient;
 use dinoco::{Entity, find_first, find_many, insert_into};
-use dinoco_engine::{Backend, DinocoAdapter, DinocoClient, MigrationColumnType, SqliteAdapter};
+use dinoco_engine::{Backend, DinocoAdapter, MigrationColumnType, SqliteAdapter};
 use dinoco_tests::{column, create_table, nullable, primary};
 
 #[derive(Debug, Entity)]
@@ -221,7 +222,7 @@ struct Access {
 #[tokio::test]
 async fn deep_business_tree_keeps_every_sibling_relation_independent() -> anyhow::Result<()> {
     let (client, path) = client("complex-business-tree").await?;
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("sqlite test") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("sqlite test") };
 
     create_table(
         adapter,

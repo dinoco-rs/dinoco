@@ -12,14 +12,15 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+use dinoco::DinocoClient;
 use dinoco::chrono::{DateTime, TimeZone, Utc};
 use dinoco::{
     ConflictSet, CreateError, DinocoValue, Entity, EntityExtend, InsertQuery, TransactionError, UpdateSet, UpsertQuery,
     count, find_first, find_many, insert_into, insert_many, remove_test_methods, setup_test_methods, transaction,
 };
 use dinoco_engine::{
-    Backend, CreateIndexMigration, DinocoAdapter, DinocoClient, DinocoSqlCompiler, MigrationColumnType,
-    MigrationDefault, MigrationIndex, MigrationIndexKind, MySqlAdapter, PostgresAdapter, SqliteAdapter,
+    Backend, CreateIndexMigration, DinocoAdapter, DinocoSqlCompiler, MigrationColumnType, MigrationDefault,
+    MigrationIndex, MigrationIndexKind, MySqlAdapter, PostgresAdapter, SqliteAdapter,
 };
 use dinoco_tests::{column, create_table, default, drop_table, primary};
 
@@ -299,7 +300,7 @@ async fn duplicates_inside_one_batch(client: DinocoClient) -> anyhow::Result<()>
         .execute(&client)
         .await;
 
-    if matches!(client.backend, Backend::Postgres(_)) {
+    if matches!(client.databases()[0].backend(), Backend::Postgres(_)) {
         // PostgreSQL updates a row once per statement, and inserts nothing.
         assert!(result.is_err());
         assert_eq!(count::<Page>().execute(&client).await?.total, 2);
@@ -485,7 +486,11 @@ async fn hooks(client: DinocoClient) -> anyhow::Result<()> {
 
     let inserts = inserts.lock().unwrap();
     assert_eq!(inserts.len(), 2);
-    let clause = if matches!(client.backend, Backend::Mysql(_)) { "ON DUPLICATE KEY UPDATE" } else { "DO UPDATE SET" };
+    let clause = if matches!(client.databases()[0].backend(), Backend::Mysql(_)) {
+        "ON DUPLICATE KEY UPDATE"
+    } else {
+        "DO UPDATE SET"
+    };
     assert!(inserts.iter().all(|(_, sql, _)| sql.contains(clause)), "{inserts:?}");
     // Every proposed row is reported, plus the bound increment and the `@updated_at` refresh binds nothing.
     assert_eq!(inserts[0].0, Some(2));

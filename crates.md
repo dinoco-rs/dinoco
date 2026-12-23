@@ -50,15 +50,14 @@ Add Dinoco to your `Cargo.toml` dependencies:
 
 ```toml
 [dependencies]
-dinoco = "2.2.6"
+dinoco = "3.0.0"
 ```
 
 Dinoco requires Rust 1.95 or newer.
 
-Upgrading from an earlier version: every generated to-one relation is now
-`Option<Box<T>>`, so models stay small however many models they point to.
-Regenerate the models with `dinoco models generate`; the
-[release notes](https://dinoco.io/en-us/docs/orm/guide/release-notes#v2-2-1)
+Upgrading from 2.x: cursor pagination (`after`/`before` on `find_many`) was
+removed; page with `take`/`skip`, or with a `where_` on the `order_by` columns.
+The [release notes](https://dinoco.io/en-us/docs/orm/guide/release-notes#v3-0-0)
 list the code changes.
 
 ### Cargo features
@@ -68,7 +67,7 @@ database can turn the others off to skip compiling their drivers:
 
 ```toml
 [dependencies]
-dinoco = { version = "2.2.6", default-features = false, features = ["postgres"] }
+dinoco = { version = "3.0.0", default-features = false, features = ["postgres"] }
 ```
 
 | Feature | Enables |

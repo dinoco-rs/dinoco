@@ -1,16 +1,15 @@
 mod ast;
 mod error;
 mod parser;
-mod resolver;
-
-use std::path::Path;
+mod project;
 
 pub use ast::*;
 pub use error::*;
+pub use project::{Project, SCHEMA_FILE, compile_project, prefixed_name};
 
 pub type CompileResult<T> = Result<T, CompileError>;
 
-/// Parses a schema without running semantic validation.
+/// Parses a `.dinoco` source without running semantic validation.
 ///
 /// Editors can use this to report every semantic issue in a syntactically valid
 /// document instead of stopping at the compiler's first validation error.
@@ -18,31 +17,25 @@ pub fn parse(source: &str) -> CompileResult<Schema> {
     parser::parse_schema(source)
 }
 
+/// Compiles models and enums given as text, without a database: what a file
+/// of a models folder holds. Projects compile through [`compile_project`] and
+/// [`Project::compile_database`].
 pub fn compile(source: &str) -> CompileResult<Schema> {
     let schema = parse(source)?;
-    if let Some(import) = schema.imports().next() {
+    for item in &schema.items {
+        let origin = match item {
+            SchemaItem::Model(_) | SchemaItem::Enum(_) => continue,
+            SchemaItem::Import(import) => &import.origin,
+            SchemaItem::Config(config) => &config.origin,
+            SchemaItem::Database(database) => &database.origin,
+            SchemaItem::Workspace(workspace) => &workspace.origin,
+        };
         return Err(CompileError::at(
-            "Imports require file-based compilation starting from `schema.dinoco`",
-            &import.origin,
-        ));
-    }
-    if let Some(import) = schema.config_imports().next() {
-        return Err(CompileError::at(
-            "`config.imports` requires file-based compilation starting from `schema.dinoco`",
-            &import.origin,
+            "Only models and enums can be compiled from text; databases and workspaces are read from \
+             `schema.dinoco` with `compile_project`",
+            origin,
         ));
     }
     parser::validate_schema(&schema)?;
     Ok(schema)
-}
-
-/// Compiles `schema.dinoco` and its complete import tree.
-pub fn compile_file(path: impl AsRef<Path>) -> CompileResult<Schema> {
-    resolver::compile_file(path.as_ref())
-}
-
-/// Like [`compile_file`], also returning every schema file the compilation
-/// read (the root and all imports), canonicalized, in load order.
-pub fn compile_file_with_sources(path: impl AsRef<Path>) -> CompileResult<(Schema, Vec<std::path::PathBuf>)> {
-    resolver::compile_file_with_sources(path.as_ref())
 }

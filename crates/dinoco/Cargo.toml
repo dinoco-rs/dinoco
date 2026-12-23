@@ -44,14 +44,14 @@ dinoco_cli = { workspace = true, optional = true }
 dinoco_compiler = { workspace = true, optional = true }
 dinoco_codegen = { workspace = true, optional = true }
 
-uuid = { version = "1.18.1", features = ["v7"] }
+uuid = { version = "1.30.0", features = ["v7"] }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
 
-# `rt-multi-thread`: `dinoco seed` runs the seed on the runtime `#[tokio::main]` builds.
+# `rt-multi-thread`: the runner runs the seed on the runtime `#[tokio::main]` builds.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync"] }
 async-trait = { workspace = true }
 anyhow = { workspace = true }
 futures-util = { workspace = true }
-thiserror = "2"
+thiserror = "2.0.21"

@@ -1,8 +1,10 @@
+use dinoco_tests::TestProject;
+
 #[test]
 fn codegen_generates_entities_enums_defaults_and_relations() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-        config {
+        database Main {
             database = "postgresql"
             database_url = env("DATABASE_URL")
         }
@@ -30,7 +32,6 @@ fn codegen_generates_entities_enums_defaults_and_relations() {
     .expect("schema");
 
     let models = dinoco_codegen::render_models(&schema);
-    let dinoco_mod = dinoco_codegen::render_dinoco_mod(&schema);
 
     assert!(models.contains("pub enum OfficeType"));
     assert!(models.contains("#[dinoco(value = \"admin\")]\n    #[serde(rename = \"admin\")]\n    Admin,"));
@@ -45,21 +46,13 @@ fn codegen_generates_entities_enums_defaults_and_relations() {
     assert!(models.contains("#[dinoco(fulltext)]\n    pub email: String"));
     assert!(models.contains("pub tokens: Vec<UserToken>"));
     assert!(models.contains("pub user: Option<Box<User>>"));
-    assert!(dinoco_mod.starts_with("#![allow(unused)]\n\n"));
-    assert!(dinoco_mod.contains("pub mod models;"));
-    assert!(!dinoco_mod.contains("MIGRATIONS"), "generated code must not embed a runtime migration table");
-    assert!(!dinoco_mod.contains("pub async fn migrate("), "generated code must not emit a runtime migrate() function");
-    assert!(dinoco_mod.contains("pub async fn connect()"));
-    assert!(dinoco_mod.contains("PostgresAdapter::direct_with_pool(database_url, 2, 10)"));
-    assert!(dinoco_mod.contains("with_read_replicas(read_replicas)"));
-    assert!(dinoco_mod.contains("with_logger(false)"));
 }
 
 #[test]
-fn codegen_routes_connect_to_the_test_ambient_under_cfg_test() {
-    let schema = dinoco_compiler::compile(
+fn codegen_renders_the_database_module_of_a_single_database() {
+    let project = TestProject::new(
         r#"
-        config {
+        database Main {
             database = "postgresql"
             database_url = env("DATABASE_URL")
         }
@@ -69,37 +62,68 @@ fn codegen_routes_connect_to_the_test_ambient_under_cfg_test() {
         }
         "#,
     )
-    .expect("schema");
+    .expect("project");
 
-    let dinoco_mod = dinoco_codegen::render_dinoco_mod(&schema);
+    let dinoco_mod = dinoco_codegen::render_dinoco_mod(project.project(), None, false).expect("dinoco/mod.rs");
 
+    assert!(dinoco_mod.starts_with("#![allow(unused)]\n\npub mod models;\n"), "{dinoco_mod}");
+    assert!(dinoco_mod.contains("\npub use models::*;\n"));
+    assert!(!dinoco_mod.contains("MIGRATIONS"), "generated code must not embed a runtime migration table");
+    assert!(!dinoco_mod.contains("fn migrate("), "generated code must not emit a runtime migrate() function");
+    assert!(!dinoco_mod.contains("mod seed"), "{dinoco_mod}");
+    assert!(dinoco_mod.contains("pub enum Database {\n    Main,\n}"), "{dinoco_mod}");
+    assert!(dinoco_mod.contains("impl ::dinoco::DatabaseName for Database {"));
+    assert!(dinoco_mod.contains("Self::Main => \"Main\","));
     assert!(dinoco_mod.contains(
-        "pub async fn connect() -> ::dinoco::anyhow::Result<::dinoco::DinocoClient> {\n    if cfg!(test) {\n        return connect_test().await;\n    }\n\n    connect_database().await\n}"
-    ));
+        "const DATABASE_MAIN: ::dinoco::DatabaseSpec = ::dinoco::DatabaseSpec {\n    name: \"Main\",\n    kind: \"postgresql\",\n    connection: \"direct\",\n    database_url: \"DATABASE_URL\",\n    replication_url: None,\n    read_replicas: &[],\n    fallback: None,\n};"
+    ), "{dinoco_mod}");
+    assert!(dinoco_mod.contains("const DATABASES: &[::dinoco::DatabaseSpec] = &[DATABASE_MAIN];"), "{dinoco_mod}");
+
+    // Under `cfg(test)`, `connect()` builds the test ambient instead.
     assert!(dinoco_mod.contains(
-        "pub async fn connect_test() -> ::dinoco::anyhow::Result<::dinoco::DinocoClient> {\n    ::dinoco::TestAmbient::new()\n        .schema(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/dinoco/schema.dinoco\"))\n        .create()\n        .await\n}"
-    ));
-    let database = dinoco_mod.split("pub async fn connect_database()").nth(1).expect("connect_database");
-    assert!(database.contains("std::env::var(\"DATABASE_URL\")?"));
-    assert!(database.contains("PostgresAdapter::direct_with_pool(database_url, 2, 10)"));
+        "pub fn connect() -> ::dinoco::Connect {\n    if cfg!(test) {\n        return connect_test();\n    }\n    connect_database()\n}"
+    ), "{dinoco_mod}");
+    assert!(dinoco_mod.contains(
+        "pub fn connect_test() -> ::dinoco::Connect {\n    let schema = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/dinoco/schema.dinoco\");\n    let ambient = ::dinoco::TestAmbient::new().schema(schema);\n    connect_database().test_ambient(ambient)\n}"
+    ), "{dinoco_mod}");
+    let database = dinoco_mod.split("pub fn connect_database()").nth(1).expect("connect_database");
+    assert!(database.contains("::dinoco::Connect::new(DATABASES)"));
     assert!(!database.contains("TestAmbient"), "the real connection never uses the test ambient");
 }
 
 #[test]
-fn codegen_passes_the_workspace_to_the_test_ambient() {
-    let schema = dinoco_compiler::compile(
+fn codegen_renders_every_database_of_a_workspace() {
+    let project = TestProject::new(
         r#"
-        config {
-            workspace {
-                dev {
-                    database     = "sqlite"
-                    database_url = env("DEV_DATABASE_URL")
-                }
+        database Main {
+            database     = "postgresql"
+            database_url = env("MAIN_DATABASE_URL")
+            fallback MainReplica
+        }
 
-                prod {
-                    database     = "postgresql"
-                    database_url = env("PROD_DATABASE_URL")
-                }
+        database MainReplica {
+            database     = "postgresql"
+            database_url = env("MAIN_REPLICA_DATABASE_URL")
+        }
+
+        database BillingDb {
+            database        = "mysql"
+            database_url    = env("BILLING_DATABASE_URL")
+            replication_url = env("BILLING_REPLICATION_URL")
+            read_replicas   = [{ database_url = env("BILLING_REPLICA_1") }, { database_url = env("BILLING_REPLICA_2") }]
+            prefix          = "billing"
+        }
+
+        database Dev {
+            database     = "sqlite"
+            database_url = env("DEV_DATABASE_URL")
+        }
+
+        workspace {
+            dev { database Dev }
+            prod {
+                with_multi_database true
+                databases [Main, BillingDb]
             }
         }
 
@@ -108,21 +132,45 @@ fn codegen_passes_the_workspace_to_the_test_ambient() {
         }
         "#,
     )
-    .expect("schema")
-    .for_workspace("prod")
-    .expect("prod workspace");
+    .expect("project");
 
-    let dinoco_mod = dinoco_codegen::render_dinoco_mod_for_workspace(&schema, Some("prod"));
+    let prod = dinoco_codegen::render_dinoco_mod(project.project(), Some("prod"), false).expect("prod");
+    assert!(prod.contains("pub enum Database {\n    Main,\n    BillingDb,\n}"), "{prod}");
+    assert!(prod.contains("Self::BillingDb => \"BillingDb\","));
+    // The fallback is declared before its primary, which points at it.
+    let replica = prod.find("const DATABASE_MAIN_REPLICA:").expect("fallback spec");
+    let main = prod.find("const DATABASE_MAIN:").expect("main spec");
+    assert!(replica < main, "{prod}");
+    assert!(prod.contains("    fallback: Some(&DATABASE_MAIN_REPLICA),\n"), "{prod}");
+    assert!(prod.contains("    database_url: \"MAIN_REPLICA_DATABASE_URL\",\n"));
+    assert!(prod.contains("    kind: \"mysql\",\n"));
+    assert!(prod.contains("    replication_url: Some(\"BILLING_REPLICATION_URL\"),\n"));
+    assert!(
+        prod.contains(
+            "    read_replicas: &[\n        \"BILLING_REPLICA_1\",\n        \"BILLING_REPLICA_2\",\n    ],\n"
+        ),
+        "{prod}"
+    );
+    assert!(
+        prod.contains("const DATABASES: &[::dinoco::DatabaseSpec] = &[DATABASE_MAIN, DATABASE_BILLING_DB];"),
+        "{prod}"
+    );
+    assert!(prod.contains("::dinoco::TestAmbient::new().schema(schema).workspace(\"prod\");"), "{prod}");
+    assert!(!prod.contains("DEV_DATABASE_URL"), "a workspace connects only to its databases");
 
-    assert!(dinoco_mod.contains(
-        ".schema(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/dinoco/schema.dinoco\"))\n        .workspace(\"prod\")\n        .create()"
-    ));
-    assert!(dinoco_mod.contains("std::env::var(\"PROD_DATABASE_URL\")?"));
+    let dev = dinoco_codegen::render_dinoco_mod(project.project(), Some("dev"), false).expect("dev");
+    assert!(dev.contains("pub enum Database {\n    Dev,\n}"), "{dev}");
+    assert!(dev.contains("    kind: \"sqlite\",\n"));
+    assert!(dev.contains(".workspace(\"dev\")"));
+    assert!(!dev.contains("MAIN_DATABASE_URL"));
+
+    let unnamed = dinoco_codegen::render_dinoco_mod(project.project(), None, false).expect_err("needs a workspace");
+    assert!(unnamed.to_string().contains("choose one"), "{unnamed}");
 }
 
 #[test]
 fn codegen_keeps_model_acronyms_together_in_generated_names() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model BusinessCNAE {
             id String @id
@@ -145,33 +193,31 @@ fn codegen_keeps_model_acronyms_together_in_generated_names() {
 }
 
 #[test]
-fn codegen_applies_logger_and_custom_postgres_pool_settings() {
-    let schema = dinoco_compiler::compile(
+fn codegen_writes_the_pgbouncer_connection_into_the_database_spec() {
+    let project = TestProject::new(
         r#"
-        config {
+        database Main {
             database = "postgresql"
-            connection = "direct"
+            connection = "pgbouncer"
             database_url = env("DATABASE_URL")
-            with_logger = true
-            min_connection = 4
-            max_connection = 24
-            read_replicas = [env("DATABASE_REPLICA_1"), env("DATABASE_REPLICA_2")]
+            read_replicas = [{ database_url = env("DATABASE_REPLICA_1") }]
         }
         "#,
     )
-    .expect("schema");
+    .expect("project");
 
-    let dinoco_mod = dinoco_codegen::render_dinoco_mod(&schema);
-    assert!(dinoco_mod.contains("PostgresAdapter::direct_with_pool(database_url, 4, 24)"));
-    assert!(dinoco_mod.contains("PostgresAdapter::direct_with_pool(std::env::var(\"DATABASE_REPLICA_1\")?, 4, 24)"));
-    assert!(dinoco_mod.contains("PostgresAdapter::direct_with_pool(std::env::var(\"DATABASE_REPLICA_2\")?, 4, 24)"));
-    assert!(dinoco_mod.contains("with_read_replicas(read_replicas).with_logger(true)"));
-    assert!(dinoco_mod.contains("with_logger(true)"));
+    let dinoco_mod = dinoco_codegen::render_dinoco_mod(project.project(), None, false).expect("dinoco/mod.rs");
+    assert!(dinoco_mod.contains("    connection: \"pgbouncer\",\n"), "{dinoco_mod}");
+    assert!(dinoco_mod.contains("    read_replicas: &[\n        \"DATABASE_REPLICA_1\",\n    ],\n"), "{dinoco_mod}");
+    // Pool sizes and the logger are no longer schema settings: the builder
+    // `connect()` returns takes them.
+    assert!(!dinoco_mod.contains("with_pool"), "{dinoco_mod}");
+    assert!(dinoco_mod.contains("`connect().max_connections(20).with_logger(true).await?`"), "{dinoco_mod}");
 }
 
 #[test]
 fn codegen_preserves_composite_primary_and_fulltext_capabilities() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model Article {
             tenantId String
@@ -197,9 +243,9 @@ fn codegen_preserves_composite_primary_and_fulltext_capabilities() {
 
 #[test]
 fn codegen_respects_uuid_snowflake_enum_defaults_and_implicit_relations() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-        config {
+        database Main {
             database = "postgresql"
             database_url = env("DATABASE_URL")
             snowflake_node_id = env("SNOWFLAKE_NODE_ID")
@@ -248,18 +294,13 @@ fn codegen_respects_uuid_snowflake_enum_defaults_and_implicit_relations() {
     assert!(models.contains("pub user_id: Option<::dinoco::Uuid>"));
     assert!(!models.contains("pub struct PostUser"));
     assert!(!models.contains("dinoco_engine"));
-
-    let dinoco_mod = dinoco_codegen::render_dinoco_mod(&schema);
-    assert!(dinoco_mod.contains("::dinoco::DinocoClient"));
-    assert!(dinoco_mod.contains("::dinoco::anyhow::Result"));
-    assert!(!dinoco_mod.contains("dinoco_engine"));
 }
 
 #[test]
 fn codegen_preserves_uuid_and_snowflake_types_on_relation_keys() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-        config {
+        database Main {
             database = "sqlite"
             database_url = env("DATABASE_URL")
             snowflake_node_id = env("SNOWFLAKE_NODE_ID")
@@ -308,9 +349,9 @@ fn codegen_preserves_uuid_and_snowflake_types_on_relation_keys() {
 
 #[test]
 fn codegen_infers_one_to_many_from_the_owning_relation_side() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-        config {
+        database Main {
             database = "sqlite"
             database_url = env("DATABASE_URL")
         }
@@ -345,9 +386,9 @@ fn codegen_infers_one_to_many_from_the_owning_relation_side() {
 
 #[test]
 fn codegen_reverses_explicit_list_relation_keys_for_the_derive() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-        config {
+        database Main {
             database = "sqlite"
             database_url = env("DATABASE_URL")
         }
@@ -376,7 +417,7 @@ fn codegen_reverses_explicit_list_relation_keys_for_the_derive() {
 
 #[test]
 fn codegen_preserves_multiple_named_relations_to_the_same_model() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model Business {
             id                   Integer           @id @default(snowflake())
@@ -393,7 +434,7 @@ fn codegen_preserves_multiple_named_relations_to_the_same_model() {
             changes_business    Business? @relation(name: "changes", fields: [changes_business_id], references: [id])
         }
 
-        config {
+        database Main {
             database = "sqlite"
             database_url = env("DATABASE_URL")
             snowflake_node_id = env("SNOWFLAKE_NODE_ID")
@@ -428,7 +469,7 @@ fn codegen_preserves_multiple_named_relations_to_the_same_model() {
 
 #[test]
 fn codegen_generates_copy_only_for_models_whose_fields_are_copy() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         enum BeaconMode {
             steady
@@ -486,7 +527,7 @@ fn codegen_generates_copy_only_for_models_whose_fields_are_copy() {
 
 #[test]
 fn codegen_keeps_named_inverse_relations_bound_to_their_distinct_foreign_keys() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model GalleryMember {
             id             Integer       @id
@@ -530,9 +571,9 @@ fn codegen_keeps_named_inverse_relations_bound_to_their_distinct_foreign_keys() 
 
 #[test]
 fn codegen_qualifies_try_from_error_when_enum_has_error_variant() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-        config {
+        database Main {
             database = "mysql"
             database_url = env("DATABASE_URL")
         }
@@ -556,7 +597,7 @@ fn codegen_qualifies_try_from_error_when_enum_has_error_variant() {
 
 #[test]
 fn codegen_marks_optional_enums_as_scalars_and_wraps_optional_defaults() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         enum Status {
             Active
@@ -587,7 +628,7 @@ fn codegen_marks_optional_enums_as_scalars_and_wraps_optional_defaults() {
 
 #[test]
 fn codegen_writes_whole_number_float_defaults_as_float_literals() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model Rate {
             id       Integer @id
@@ -610,7 +651,7 @@ fn codegen_writes_whole_number_float_defaults_as_float_literals() {
 
 #[test]
 fn codegen_boxes_every_singular_relation() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model Topic {
             id        Integer @id
@@ -642,7 +683,7 @@ fn codegen_boxes_every_singular_relation() {
 
 #[test]
 fn generated_self_relation_model_compiles_with_public_orm_builders_and_serde() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model Topic {
             id        Integer @id
@@ -709,7 +750,7 @@ fn main() {
 
 #[test]
 fn codegen_generates_both_sides_of_a_one_to_one_relation() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model Account {
             id      Integer  @id @default(autoincrement())
@@ -746,7 +787,7 @@ fn codegen_generates_both_sides_of_a_one_to_one_relation() {
 
 #[test]
 fn codegen_binds_named_and_self_one_to_one_inverses_to_their_owner() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model Step {
             id          Integer @id
@@ -791,7 +832,7 @@ fn codegen_binds_named_and_self_one_to_one_inverses_to_their_owner() {
 
 #[test]
 fn codegen_boxes_singular_relations_in_and_out_of_cycles_across_models() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model Warehouse {
             id         Integer    @id
@@ -830,7 +871,7 @@ fn codegen_boxes_singular_relations_in_and_out_of_cycles_across_models() {
 
 #[test]
 fn generated_one_to_one_models_compile_with_includes_and_nested_inserts() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model Account {
             id      Integer  @id
@@ -897,7 +938,7 @@ fn main() {
 
 #[test]
 fn codegen_marks_updated_at_fields_for_the_entity_derive() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model Article {
             id         String    @id
@@ -940,36 +981,71 @@ fn codegen_marks_updated_at_fields_for_the_entity_derive() {
 
 #[test]
 fn codegen_declares_the_project_seed_and_transform_modules() {
-    let schema = dinoco_compiler::compile(
-        r#"
-        config {
-            database = "sqlite"
-            database_url = env("DATABASE_URL")
-        }
+    let source = |transform: &str| {
+        format!(
+            r#"
+            database Main {{
+                database = "sqlite"
+                database_url = env("DATABASE_URL")
+                {transform}
+            }}
 
-        model Role {
-            id String @id
-        }
-        "#,
-    )
-    .expect("schema");
-    let render = |transform, seed| {
-        dinoco_codegen::render_dinoco_mod_for(&schema, None, dinoco_codegen::ProjectModules { transform, seed })
+            model Role {{
+                id String @id
+            }}
+            "#
+        )
+    };
+    let plain = TestProject::new(&source("")).expect("project");
+    let render = |project: &TestProject, seed| {
+        dinoco_codegen::render_dinoco_mod(project.project(), None, seed).expect("dinoco/mod.rs")
     };
 
-    let plain = render(false, false);
-    assert!(!plain.contains("mod seed") && !plain.contains("mod transform"), "{plain}");
+    let without = render(&plain, false);
+    assert!(!without.contains("mod seed") && !without.contains("mod transform"), "{without}");
 
-    let with_seed = render(false, true);
+    let with_seed = render(&plain, true);
     assert!(with_seed.contains("\npub mod seed;\n"), "the seed is public, so `dinoco seed` reaches it: {with_seed}");
     assert!(!with_seed.contains("mod transform"), "{with_seed}");
 
-    let both = render(true, true);
-    assert!(both.contains("\nmod transform;\n") && both.contains("\npub mod seed;\n"), "{both}");
+    let transformed =
+        TestProject::new(&source(r#"transform = { file_name = "transforms/main.rs" }"#)).expect("project");
+    let both = render(&transformed, true);
+    assert!(both.contains("#[path = \"transforms/main.rs\"]\nmod transforms_main;\n"), "{both}");
+    assert!(both.contains("the transform of `Main`"), "{both}");
+    assert!(both.contains("\npub mod seed;\n"), "{both}");
 
-    // The older entry point still renders without a seed.
-    assert_eq!(dinoco_codegen::render_dinoco_mod_with(&schema, None, true), render(true, false));
+    let modules = dinoco_codegen::transform_modules(transformed.project(), None).expect("modules");
+    assert_eq!(
+        modules,
+        [dinoco_codegen::TransformModule {
+            file: "transforms/main.rs".into(),
+            module: "transforms_main".into(),
+            databases: vec!["Main".into()],
+        }]
+    );
     assert_eq!(dinoco_codegen::SEED_PATHS, ["dinoco/seed.rs", "dinoco/seed/mod.rs"]);
+}
+
+#[test]
+fn codegen_declares_one_module_per_transform_file() {
+    let project = TestProject::new(
+        r#"
+        database Main { database = "sqlite" database_url = env("A") transform = { file_name = "transform.rs" } }
+        database Billing { database = "sqlite" database_url = env("B") transform = { file_name = "transform.rs" } }
+        database Audit { database = "sqlite" database_url = env("C") transform = { file_name = "models.rs" } }
+        workspace { prod { with_multi_database true databases [Main, Billing, Audit] } }
+        model Role { id String @id }
+        "#,
+    )
+    .expect("project");
+
+    let modules = dinoco_codegen::transform_modules(project.project(), Some("prod")).expect("modules");
+    assert_eq!(modules.len(), 2, "{modules:?}");
+    assert_eq!(modules[0].module, "transform");
+    assert_eq!(modules[0].databases, ["Main", "Billing"]);
+    // `models` is taken by the generated models module.
+    assert_eq!(modules[1].module, "models_transform");
 }
 
 /// `tests/fixtures/payments/models/` is what codegen writes for the fixture
@@ -978,8 +1054,9 @@ fn codegen_declares_the_project_seed_and_transform_modules() {
 #[test]
 fn payments_fixture_models_match_codegen() {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/payments");
-    let source = std::fs::read_to_string(fixture.join("schema.dinoco")).expect("payments schema");
-    let schema = dinoco_compiler::compile(&source).expect("payments schema compiles");
+    let schema = dinoco_compiler::compile_project(fixture.join("schema.dinoco"))
+        .and_then(|project| project.compile_database("Main"))
+        .expect("payments schema compiles");
 
     let mut files = vec![("mod.rs".to_string(), dinoco_codegen::render_models_mod(&schema))];
     for model in schema.models() {
@@ -1013,9 +1090,9 @@ fn payments_fixture_models_match_codegen() {
 
 #[test]
 fn codegen_marks_watched_models_and_reads_the_replication_url() {
-    let schema = dinoco_compiler::compile(
+    let project = TestProject::new(
         r#"
-        config {
+        database Main {
             database = "postgresql"
             database_url = env("DATABASE_URL")
             replication_url = env("REPLICATION_DATABASE_URL")
@@ -1033,7 +1110,8 @@ fn codegen_marks_watched_models_and_reads_the_replication_url() {
         }
         "#,
     )
-    .expect("schema");
+    .expect("project");
+    let schema = project.schema().expect("schema");
 
     let models = schema.models().map(|model| (model.name.clone(), dinoco_codegen::render_model_file(model, &schema)));
     for (name, source) in models {
@@ -1041,27 +1119,21 @@ fn codegen_marks_watched_models_and_reads_the_replication_url() {
         assert_eq!(watched, name == "Account", "{name}:\n{source}");
     }
 
-    let dinoco_mod = dinoco_codegen::render_dinoco_mod(&schema);
-    assert!(
-        dinoco_mod.contains(
-            "    Ok(match std::env::var(\"REPLICATION_DATABASE_URL\") {\n        Ok(url) => client.with_replication_url(url),\n        Err(_) => client,\n    })"
-        ),
-        "{dinoco_mod}"
-    );
+    let dinoco_mod = dinoco_codegen::render_dinoco_mod(project.project(), None, false).expect("dinoco/mod.rs");
+    assert!(dinoco_mod.contains("    replication_url: Some(\"REPLICATION_DATABASE_URL\"),\n"), "{dinoco_mod}");
 }
 
 #[test]
-fn codegen_leaves_the_client_alone_without_a_replication_url() {
-    let schema = dinoco_compiler::compile(
+fn codegen_leaves_the_replication_url_out_without_one() {
+    let project = TestProject::new(
         r#"
-        config {
+        database Main {
             database = "mysql"
             database_url = env("DATABASE_URL")
         }
         "#,
     )
-    .expect("schema");
-    let dinoco_mod = dinoco_codegen::render_dinoco_mod(&schema);
-    assert!(!dinoco_mod.contains("with_replication_url"), "{dinoco_mod}");
-    assert!(dinoco_mod.contains("Ok(client.with_read_replicas(read_replicas).with_logger(false))"));
+    .expect("project");
+    let dinoco_mod = dinoco_codegen::render_dinoco_mod(project.project(), None, false).expect("dinoco/mod.rs");
+    assert!(dinoco_mod.contains("    replication_url: None,\n"), "{dinoco_mod}");
 }

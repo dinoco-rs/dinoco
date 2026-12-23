@@ -68,7 +68,10 @@ fn find_param(url: &str, param: &str) -> Option<usize> {
 ///
 /// Uses the process's default crypto provider when the application installed
 /// one, `ring` otherwise, so it never panics when both `ring` and `aws-lc-rs`
-/// are compiled into the binary. Trusted roots are Mozilla's, embedded through
+/// are compiled into the binary. `ring` has no post-quantum key exchange: an
+/// application that wants it installs `aws-lc-rs` as the default provider
+/// (`rustls::crypto::aws_lc_rs::default_provider().install_default()`), and
+/// that one is used. Trusted roots are Mozilla's, embedded through
 /// `webpki-roots`, so no system certificate store is needed.
 pub(super) fn connector(mode: TlsMode) -> anyhow::Result<Option<MakeRustlsConnect>> {
     if mode == TlsMode::Disable {
@@ -77,6 +80,8 @@ pub(super) fn connector(mode: TlsMode) -> anyhow::Result<Option<MakeRustlsConnec
 
     let provider = match CryptoProvider::get_default() {
         Some(provider) => Arc::clone(provider),
+        // Deprecated for its lack of post-quantum algorithms, see above.
+        #[allow(deprecated)]
         None => Arc::new(rustls::crypto::ring::default_provider()),
     };
     let verifier: Arc<dyn ServerCertVerifier> = match mode {

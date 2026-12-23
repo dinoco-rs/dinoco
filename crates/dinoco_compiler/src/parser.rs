@@ -6,8 +6,8 @@ use pest_derive::Parser;
 
 use crate::ast::{
     Attribute, AttributeArgument, AttributeValue, Condition, ConditionOperator, ConditionValue, ConfigBlock,
-    ConfigEntry, ConfigImport, ConfigValue, EnumDef, FieldType, Import, Model, ModelField, Schema, SchemaItem,
-    SourceOrigin, WorkspaceConfig,
+    ConfigEntry, ConfigValue, DatabaseBlock, DatabaseKind, EnumDef, FieldType, Import, Model, ModelField, Schema,
+    SchemaItem, SourceOrigin, WorkspaceBlock, WorkspaceConfig,
 };
 use crate::error::CompileError;
 
@@ -31,6 +31,8 @@ pub(crate) fn parse_schema_with_file(source: &str, file: &str) -> CompileResult<
         match pair.as_rule() {
             Rule::import_statement => items.push(SchemaItem::Import(parse_import(pair, file)?)),
             Rule::config_block => items.push(SchemaItem::Config(parse_config(pair, file)?)),
+            Rule::database_block => items.push(SchemaItem::Database(parse_database(pair, file)?)),
+            Rule::workspace_block => items.push(SchemaItem::Workspace(parse_workspace_block(pair, file)?)),
             Rule::enum_block => items.push(SchemaItem::Enum(parse_enum(pair, file)?)),
             Rule::model_block => items.push(SchemaItem::Model(parse_model(pair, file)?)),
             Rule::EOI => {}
@@ -55,33 +57,36 @@ fn parse_import(pair: Pair<'_, Rule>, file: &str) -> CompileResult<Import> {
     Ok(Import { symbols, path: path.ok_or_else(|| CompileError::at("expected import path", &origin))?, origin })
 }
 
+/// A `config { ... }` block, removed in v3: kept only to report it.
 fn parse_config(pair: Pair<'_, Rule>, file: &str) -> CompileResult<ConfigBlock> {
     let origin = pair_origin(&pair, file);
-    let mut entries = Vec::new();
-    let mut workspaces = Vec::new();
+    let entries = pair
+        .into_inner()
+        .filter(|pair| pair.as_rule() == Rule::config_entry)
+        .map(|entry| parse_config_entry(entry, file))
+        .collect::<CompileResult<Vec<_>>>()?;
+    Ok(ConfigBlock { name: String::new(), entries, origin })
+}
 
-    for pair in pair.into_inner() {
-        match pair.as_rule() {
-            Rule::config_entry => entries.push(parse_config_entry(pair, file)?),
-            Rule::workspace_block => {
-                for workspace in pair.into_inner() {
-                    if workspace.as_rule() == Rule::workspace_entry {
-                        workspaces.push(parse_workspace(workspace, file)?);
-                    }
-                }
-            }
-            _ => return Err(pair_error(&pair, "unexpected config item")),
-        }
-    }
+fn parse_database(pair: Pair<'_, Rule>, file: &str) -> CompileResult<DatabaseBlock> {
+    let origin = pair_origin(&pair, file);
+    let mut inner = pair.into_inner();
+    let name = expect_rule(&mut inner, Rule::ident, "expected database name")?.as_str().to_string();
+    let entries = inner
+        .filter(|pair| pair.as_rule() == Rule::config_entry)
+        .map(|entry| parse_config_entry(entry, file))
+        .collect::<CompileResult<Vec<_>>>()?;
+    Ok(DatabaseBlock { name, entries, origin })
+}
 
-    if let Some(entry) = entries.iter().find(|entry| entry.key == "custom_derives") {
-        return Err(CompileError::at(
-            "`config.custom_derives` was removed; customize generated code from `dinoco/transform.rs` instead (see the Code transforms docs)",
-            &entry.origin,
-        ));
-    }
-    let imports = parse_config_imports(&entries)?;
-    Ok(ConfigBlock { entries, workspaces, imports, origin })
+fn parse_workspace_block(pair: Pair<'_, Rule>, file: &str) -> CompileResult<WorkspaceBlock> {
+    let origin = pair_origin(&pair, file);
+    let workspaces = pair
+        .into_inner()
+        .filter(|pair| pair.as_rule() == Rule::workspace_entry)
+        .map(|workspace| parse_workspace(workspace, file))
+        .collect::<CompileResult<Vec<_>>>()?;
+    Ok(WorkspaceBlock { workspaces, origin })
 }
 
 fn parse_workspace(pair: Pair<'_, Rule>, file: &str) -> CompileResult<WorkspaceConfig> {
@@ -98,47 +103,14 @@ fn parse_workspace(pair: Pair<'_, Rule>, file: &str) -> CompileResult<WorkspaceC
 fn parse_config_entry(pair: Pair<'_, Rule>, file: &str) -> CompileResult<ConfigEntry> {
     let origin = pair_origin(&pair, file);
     let mut inner = pair.into_inner();
-    let key = expect_rule(&mut inner, Rule::ident, "expected config key")?.as_str().to_string();
-    let value = parse_config_value(expect_rule(&mut inner, Rule::config_value, "expected config value")?, file)?;
+    let key = expect_rule(&mut inner, Rule::ident, "expected setting name")?.as_str().to_string();
+    let value = parse_config_value(expect_rule(&mut inner, Rule::config_value, "expected setting value")?, file)?;
 
     Ok(ConfigEntry { key, value, origin })
 }
 
-fn parse_config_imports(entries: &[ConfigEntry]) -> CompileResult<Vec<ConfigImport>> {
-    let Some(entry) = entries.iter().find(|entry| entry.key == "imports") else {
-        return Ok(Vec::new());
-    };
-    let ConfigValue::Array(values) = &entry.value else {
-        return Err(CompileError::at("`config.imports` must be an array of non-empty file paths", &entry.origin));
-    };
-
-    let mut paths = HashSet::new();
-    values
-        .iter()
-        .map(|value| {
-            let ConfigValue::String(path) = value else {
-                return Err(CompileError::at(
-                    "Every `config.imports` item must be a non-empty string path",
-                    &entry.origin,
-                ));
-            };
-            if path.trim().is_empty() {
-                return Err(CompileError::at("`config.imports` paths cannot be empty", &entry.origin));
-            }
-            if !paths.insert(path.as_str()) {
-                return Err(CompileError::at(
-                    format!("Schema path `{path}` is listed more than once in `config.imports`"),
-                    &entry.origin,
-                ));
-            }
-            Ok(ConfigImport { path: path.clone(), origin: entry.origin.clone() })
-        })
-        .collect()
-}
-
 pub(crate) fn validate_schema(schema: &Schema) -> CompileResult<()> {
     validate_declarations(schema)?;
-    validate_config_values(schema)?;
     validate_model_attributes(schema)?;
     validate_index_attributes(schema)?;
     validate_index_conditions(schema)?;
@@ -199,20 +171,12 @@ pub(crate) fn validate_schema(schema: &Schema) -> CompileResult<()> {
     }
 
     if let Some(origin) = snowflake_origin {
-        let configs = schema.config().into_iter().flat_map(config_entry_scopes).collect::<Vec<_>>();
-        if configs.is_empty() {
-            return Err(CompileError::at("snowflake() requires config.snowflake_node_id = env(\"...\")", origin));
-        }
-        for (scope, entries) in configs {
-            let has_node_id = entries
-                .iter()
-                .any(|entry| entry.key == "snowflake_node_id" && matches!(entry.value, ConfigValue::Env(_)));
-            if !has_node_id {
-                return Err(CompileError::at(
-                    format!("snowflake() requires {scope}.snowflake_node_id = env(\"...\")"),
-                    origin,
-                ));
-            }
+        let has_node_id = schema.config().and_then(|config| config.entry("snowflake_node_id")).is_some();
+        if !has_node_id {
+            return Err(CompileError::at(
+                format!("snowflake() requires {} to declare snowflake_node_id = env(\"...\")", database_scope(schema)),
+                origin,
+            ));
         }
     }
 
@@ -222,70 +186,12 @@ pub(crate) fn validate_schema(schema: &Schema) -> CompileResult<()> {
 fn validate_declarations(schema: &Schema) -> CompileResult<()> {
     const SCALAR_TYPES: [&str; 7] = ["String", "Boolean", "Integer", "Float", "DateTime", "Date", "Json"];
 
-    let configs = schema
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            SchemaItem::Config(config) => Some(config),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if let [first, second, ..] = configs.as_slice() {
-        return Err(CompileError::at("Only one `config` block is allowed", &second.origin)
-            .with_related("first config block is here", &first.origin));
-    }
-
-    for config in configs {
-        let mut keys = HashMap::new();
-        for entry in &config.entries {
-            if let Some(first) = keys.insert(entry.key.as_str(), &entry.origin) {
-                return Err(CompileError::at(
-                    format!("Config key `{}` is declared more than once", entry.key),
-                    &entry.origin,
-                )
-                .with_related("first declaration is here", first));
-            }
-        }
-
-        if config.entries.iter().any(|entry| !matches!(entry.key.as_str(), "imports")) && !config.workspaces.is_empty()
-        {
-            return source_error(
-                &config.origin,
-                "A `config` block cannot mix top-level database settings with `workspace` settings; remove the top-level `database` and `database_url` entries",
-            );
-        }
-
-        let mut workspace_names = HashMap::new();
-        for workspace in &config.workspaces {
-            if let Some(first) = workspace_names.insert(workspace.name.as_str(), &workspace.origin) {
-                return Err(CompileError::at(
-                    format!("Workspace `{}` is declared more than once", workspace.name),
-                    &workspace.origin,
-                )
-                .with_related("first declaration is here", first));
-            }
-            let mut keys = HashMap::new();
-            for entry in &workspace.entries {
-                if let Some(first) = keys.insert(entry.key.as_str(), &entry.origin) {
-                    return Err(CompileError::at(
-                        format!(
-                            "Config key `{}` is declared more than once in workspace `{}`",
-                            entry.key, workspace.name
-                        ),
-                        &entry.origin,
-                    )
-                    .with_related("first declaration is here", first));
-                }
-            }
-        }
-    }
-
     let mut type_names = HashMap::new();
     for item in &schema.items {
         let declaration = match item {
             SchemaItem::Enum(item) => Some((item.name.as_str(), &item.origin)),
             SchemaItem::Model(item) => Some((item.name.as_str(), &item.origin)),
-            SchemaItem::Import(_) | SchemaItem::Config(_) => None,
+            SchemaItem::Import(_) | SchemaItem::Config(_) | SchemaItem::Database(_) | SchemaItem::Workspace(_) => None,
         };
         if let Some((name, origin)) = declaration {
             if SCALAR_TYPES.contains(&name) {
@@ -907,196 +813,38 @@ fn validate_watch_changes(schema: &Schema) -> CompileResult<()> {
     let Some(watch) = schema.models().find_map(|model| model.attribute("with_watch_changes")) else {
         return Ok(());
     };
-
-    let scopes = schema.config().into_iter().flat_map(config_entry_scopes).collect::<Vec<_>>();
-    if scopes.is_empty() {
+    let Some(config) = schema.config() else {
         return Err(CompileError::at(
-            "@@with_watch_changes requires a config block with a PostgreSQL or MySQL database and \
-             replication_url = env(\"...\")",
+            "@@with_watch_changes requires a PostgreSQL or MySQL database with replication_url = env(\"...\")",
+            &watch.origin,
+        ));
+    };
+    if matches!(config.kind(), Some(DatabaseKind::Sqlite) | None) {
+        return Err(CompileError::at(
+            format!(
+                "@@with_watch_changes requires PostgreSQL or MySQL, and {} is SQLite, which has no change log to stream",
+                database_scope(schema)
+            ),
             &watch.origin,
         ));
     }
-
-    let mut supported = false;
-    for (scope, entries) in scopes {
-        let database = entries.iter().find(|entry| entry.key == "database").and_then(|entry| match &entry.value {
-            ConfigValue::String(value) | ConfigValue::Ident(value) => Some(value.as_str()),
-            _ => None,
-        });
-        if matches!(database, Some("sqlite") | None) {
-            continue;
-        }
-        supported = true;
-        if !entries.iter().any(|entry| entry.key == "replication_url" && matches!(entry.value, ConfigValue::Env(_))) {
-            return Err(CompileError::at(
-                format!(
-                    "@@with_watch_changes requires {scope}.replication_url = env(\"...\"): the URL of the replication \
-                     user that streams the changes"
-                ),
-                &watch.origin,
-            ));
-        }
-    }
-
-    if !supported {
+    if config.entry("replication_url").is_none() {
         return Err(CompileError::at(
-            "@@with_watch_changes requires PostgreSQL or MySQL; SQLite has no change log to stream",
+            format!(
+                "@@with_watch_changes requires {} to declare replication_url = env(\"...\"): the URL of the \
+                 replication user that streams the changes",
+                database_scope(schema)
+            ),
             &watch.origin,
         ));
     }
-
     Ok(())
 }
 
-fn validate_config_values(schema: &Schema) -> CompileResult<()> {
-    for config in schema.items.iter().filter_map(|item| match item {
-        SchemaItem::Config(config) => Some(config),
-        _ => None,
-    }) {
-        let database_entries =
-            config.entries.iter().filter(|entry| !matches!(entry.key.as_str(), "imports")).cloned().collect::<Vec<_>>();
-        if !database_entries.is_empty() {
-            validate_config_scope("config", &database_entries)?;
-        }
-        for workspace in &config.workspaces {
-            if let Some(entry) = workspace.entries.iter().find(|entry| matches!(entry.key.as_str(), "imports")) {
-                return Err(CompileError::at(
-                    format!("`{}` must be declared at the top level of `config`", entry.key),
-                    &entry.origin,
-                ));
-            }
-            validate_config_scope(&format!("config.workspace.{}", workspace.name), &workspace.entries)?;
-        }
-    }
-
-    Ok(())
-}
-
-fn validate_config_scope(scope: &str, entries: &[ConfigEntry]) -> CompileResult<()> {
-    for entry in entries {
-        match (entry.key.as_str(), &entry.value) {
-            ("database_url", ConfigValue::Env(name)) if !name.trim().is_empty() => {}
-            ("database_url", ConfigValue::Env(_)) => {
-                return schema_error(format!("`{scope}.database_url` env name cannot be empty"));
-            }
-            ("database_url", _) => {
-                return schema_error(format!("`{scope}.database_url` only accepts env(\"DATABASE_URL\")"));
-            }
-            ("read_replicas", ConfigValue::Array(values))
-                if values.iter().all(|value| matches!(value, ConfigValue::Env(name) if !name.trim().is_empty())) => {}
-            ("read_replicas", ConfigValue::Array(_)) => {
-                return schema_error(format!("`{scope}.read_replicas` only accepts non-empty env(...) values"));
-            }
-            ("read_replicas", _) => {
-                return schema_error(format!("`{scope}.read_replicas` must be an array of env(...) values"));
-            }
-            ("snowflake_node_id", ConfigValue::Env(name)) if !name.trim().is_empty() => {}
-            ("snowflake_node_id", ConfigValue::Env(_)) => {
-                return schema_error(format!("`{scope}.snowflake_node_id` env name cannot be empty"));
-            }
-            ("snowflake_node_id", _) => {
-                return schema_error(format!("`{scope}.snowflake_node_id` only accepts env(...)"));
-            }
-            ("replication_url", ConfigValue::Env(name)) if !name.trim().is_empty() => {}
-            ("replication_url", ConfigValue::Env(_)) => {
-                return schema_error(format!("`{scope}.replication_url` env name cannot be empty"));
-            }
-            ("replication_url", _) => {
-                return schema_error(format!("`{scope}.replication_url` only accepts env(\"REPLICATION_DATABASE_URL\")"));
-            }
-            ("with_logger", ConfigValue::Boolean(_)) => {}
-            ("with_logger", _) => {
-                return schema_error(format!("`{scope}.with_logger` must be `true` or `false`"));
-            }
-            ("query_mode", _) => {
-                return schema_error(format!(
-                    "`{scope}.query_mode` was removed together with `find_batch(...)`; delete this entry"
-                ));
-            }
-            ("migration_engine", _) => {
-                return schema_error(format!(
-                    "`{scope}.migration_engine` was removed; migrations are always generated from schema.dinoco, so delete this entry"
-                ));
-            }
-            ("min_connection" | "max_connection", ConfigValue::Integer(value)) if *value > 0 => {}
-            ("min_connection" | "max_connection", _) => {
-                return schema_error(format!("`{scope}.{}` must be a positive integer", entry.key));
-            }
-            _ => {}
-        }
-    }
-
-    let database = entries
-        .iter()
-        .find(|entry| entry.key == "database")
-        .ok_or_else(|| CompileError::new(format!("`{scope}.database` is required"), 1, 1))?;
-    let database = match &database.value {
-        ConfigValue::String(value) | ConfigValue::Ident(value)
-            if matches!(value.as_str(), "postgresql" | "postgres" | "mysql" | "sqlite") =>
-        {
-            value.as_str()
-        }
-        _ => {
-            return schema_error(format!("`{scope}.database` must be `postgresql`, `mysql`, or `sqlite`"));
-        }
-    };
-
-    if !entries.iter().any(|entry| entry.key == "database_url") {
-        return schema_error(format!("`{scope}.database_url = env(\"DATABASE_URL\")` is required"));
-    }
-
-    if database == "sqlite" && entries.iter().any(|entry| entry.key == "replication_url") {
-        return schema_error(format!(
-            "`{scope}.replication_url` is supported only for PostgreSQL and MySQL; SQLite cannot stream its changes"
-        ));
-    }
-
-    let connection = entries.iter().find(|entry| entry.key == "connection");
-    let connection = match connection.map(|entry| &entry.value) {
-        None => "direct",
-        Some(ConfigValue::String(value) | ConfigValue::Ident(value))
-            if matches!(value.as_str(), "direct" | "pgbouncer") =>
-        {
-            value
-        }
-        Some(_) => {
-            return schema_error(format!("`{scope}.connection` must be `direct` or `pgbouncer`"));
-        }
-    };
-
-    let min_connection = config_positive_integer(entries, "min_connection").unwrap_or(2);
-    let max_connection = config_positive_integer(entries, "max_connection").unwrap_or(10);
-    let configures_pool = entries.iter().any(|entry| matches!(entry.key.as_str(), "min_connection" | "max_connection"));
-    if configures_pool && !(matches!(database, "postgresql" | "postgres") && connection == "direct") {
-        return schema_error(format!(
-            "`{scope}.min_connection` and `{scope}.max_connection` are supported only for PostgreSQL with `connection = \"direct\"`"
-        ));
-    }
-    if min_connection > max_connection {
-        return schema_error(format!(
-            "`{scope}.min_connection` ({min_connection}) cannot be greater than `{scope}.max_connection` ({max_connection})"
-        ));
-    }
-
-    Ok(())
-}
-
-fn config_positive_integer(entries: &[ConfigEntry], key: &str) -> Option<usize> {
-    entries.iter().find(|entry| entry.key == key).and_then(|entry| match &entry.value {
-        ConfigValue::Integer(value) if *value > 0 => usize::try_from(*value).ok(),
-        _ => None,
-    })
-}
-
-fn config_entry_scopes(config: &ConfigBlock) -> Vec<(String, &[ConfigEntry])> {
-    if config.workspaces.is_empty() {
-        vec![("config".to_string(), config.entries.as_slice())]
-    } else {
-        config
-            .workspaces
-            .iter()
-            .map(|workspace| (format!("config.workspace.{}", workspace.name), workspace.entries.as_slice()))
-            .collect()
+fn database_scope(schema: &Schema) -> String {
+    match schema.config() {
+        Some(config) if !config.name.is_empty() => format!("database `{}`", config.name),
+        _ => "its database".to_string(),
     }
 }
 
@@ -1763,10 +1511,6 @@ fn non_empty_string_or_ident(
         return source_error(&field.origin, format!("{label} on `{}.{}` cannot be empty", model.name, field.name));
     }
     Ok(value.to_string())
-}
-
-fn schema_error<T>(message: impl Into<String>) -> CompileResult<T> {
-    Err(CompileError::new(message, 1, 1))
 }
 
 fn source_error<T>(origin: &SourceOrigin, message: impl Into<String>) -> CompileResult<T> {

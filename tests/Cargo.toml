@@ -118,6 +118,10 @@ name = "dinoco_test_ambient"
 path = "tests/dinoco/test_ambient.rs"
 
 [[test]]
+name = "dinoco_multi_database"
+path = "tests/dinoco/multi_database.rs"
+
+[[test]]
 name = "dinoco_query_extensions"
 path = "tests/dinoco/query_extensions.rs"
 
@@ -133,9 +137,6 @@ path = "tests/dinoco/runtime_enums.rs"
 name = "dinoco_runtime_regressions"
 path = "tests/dinoco/runtime_regressions.rs"
 
-[[test]]
-name = "dinoco_keyset_pagination"
-path = "tests/dinoco/keyset_pagination.rs"
 
 [[test]]
 name = "dinoco_not_in_batch"
@@ -192,6 +193,10 @@ path = "tests/dinoco_codegen/generate_models.rs"
 [[test]]
 name = "dinoco_codegen_transform"
 path = "tests/dinoco_codegen/transform.rs"
+
+[[test]]
+name = "dinoco_codegen_workspace"
+path = "tests/dinoco_codegen/workspace.rs"
 
 [[test]]
 name = "dinoco_compiler_compile"

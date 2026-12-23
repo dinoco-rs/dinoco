@@ -107,7 +107,7 @@ model Account {
 
 fn schema_source(backend: Backend, models: &str) -> String {
     format!(
-        "config {{\n    database = \"{}\"\n    database_url = env(\"DATABASE_URL\")\n}}\n{models}",
+        "database Main {{\n    database = \"{}\"\n    database_url = env(\"DATABASE_URL\")\n}}\n{models}",
         backend.provider()
     )
 }
@@ -495,7 +495,7 @@ async fn connect(backend: Backend, url: &str) -> anyhow::Result<CliDatabase> {
 
 fn write_schema(project: &Path, backend: Backend, models: &str) {
     fs::create_dir_all(project.join("dinoco")).expect("dinoco directory");
-    fs::write(project.join("dinoco/schema.dinoco"), schema_source(backend, models)).expect("schema");
+    dinoco_tests::write_project(&project.join("dinoco"), schema_source(backend, models)).expect("schema");
 }
 
 fn run_cli(project: &Path, database_url: &str, args: &[&str]) -> Output {
@@ -517,10 +517,10 @@ fn combined_output(output: &Output) -> String {
 }
 
 fn migration_dirs(project: &Path) -> Vec<PathBuf> {
-    let mut migrations = fs::read_dir(project.join("dinoco/migrations"))
+    let mut migrations = fs::read_dir(project.join("dinoco/migrations/main"))
         .expect("migrations")
         .map(|entry| entry.expect("migration entry").path())
-        .filter(|path| path.is_dir())
+        .filter(|path| path.is_dir() && !path.ends_with("schema"))
         .collect::<Vec<_>>();
     migrations.sort();
     migrations

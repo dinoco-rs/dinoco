@@ -78,26 +78,34 @@ impl PostgresAdapter {
         min_connections: usize,
         max_connections: usize,
     ) -> anyhow::Result<Self> {
-        if min_connections == 0 {
-            anyhow::bail!("PostgreSQL min_connections must be greater than zero");
-        }
-        if max_connections == 0 {
-            anyhow::bail!("PostgreSQL max_connections must be greater than zero");
-        }
-        if min_connections > max_connections {
-            anyhow::bail!(
-                "PostgreSQL min_connections ({min_connections}) cannot be greater than max_connections ({max_connections})"
-            );
-        }
+        check_pool_limits(min_connections, max_connections)?;
+        Self::from_url(url.into(), PostgresMode::Direct, Some((min_connections, max_connections)), true).await
+    }
 
-        Self::from_url(url.into(), PostgresMode::Direct, Some((min_connections, max_connections))).await
+    /// Like [`direct_with_pool`](Self::direct_with_pool), without opening the
+    /// minimum connections up front: the pool connects on first use. For a
+    /// database that can't be reached at startup but has a fallback (or is
+    /// one), so the application starts and the database joins once it is
+    /// back.
+    pub async fn direct_with_pool_lazy(
+        url: impl Into<String>,
+        min_connections: usize,
+        max_connections: usize,
+    ) -> anyhow::Result<Self> {
+        check_pool_limits(min_connections, max_connections)?;
+        Self::from_url(url.into(), PostgresMode::Direct, Some((min_connections, max_connections)), false).await
     }
 
     pub async fn pgbouncer(url: impl Into<String>) -> anyhow::Result<Self> {
-        Self::from_url(url.into(), PostgresMode::PgBouncer, None).await
+        Self::from_url(url.into(), PostgresMode::PgBouncer, None, false).await
     }
 
-    async fn from_url(url: String, mode: PostgresMode, pool_limits: Option<(usize, usize)>) -> anyhow::Result<Self> {
+    async fn from_url(
+        url: String,
+        mode: PostgresMode,
+        pool_limits: Option<(usize, usize)>,
+        warm: bool,
+    ) -> anyhow::Result<Self> {
         let (pg_config, tls_mode) = tls::parse_url(&url)?;
         // `Fast` recycling keeps each connection's prepared statements.
         let manager_config = ManagerConfig { recycling_method: RecyclingMethod::Fast };
@@ -111,7 +119,7 @@ impl PostgresAdapter {
         }
         let pool = builder.build()?;
 
-        if let Some((min_connections, _)) = pool_limits {
+        if let Some((min_connections, _)) = pool_limits.filter(|_| warm) {
             let mut warm_connections = Vec::with_capacity(min_connections);
             for _ in 0..min_connections {
                 warm_connections
@@ -221,12 +229,17 @@ impl PostgresAdapter {
                 match message {
                     LiveTransactionMessage::Execute { command, reply } => {
                         let result = match (*command).compile(Dialect::Postgres) {
-                            Ok(command) => execute_transaction_command(&transaction, mode, &command)
-                                .await
-                                .and_then(|raw| command.finish(raw)),
+                            Ok(command) => {
+                                execute_transaction_command(PgTransaction::Local(&transaction), mode, &command)
+                                    .await
+                                    .and_then(|raw| command.finish(raw))
+                            }
                             Err(error) => Err(error),
                         };
                         let _ = reply.send(result);
+                    }
+                    LiveTransactionMessage::Prepare { reply } => {
+                        let _ = reply.send(Err(crate::cannot_prepare()));
                     }
                     LiveTransactionMessage::Commit { reply } => {
                         let result = transaction.commit().await.map_err(anyhow::Error::from);
@@ -240,6 +253,88 @@ impl PostgresAdapter {
                     }
                 }
             }
+        });
+
+        ready_receiver.await.map_err(|_| anyhow!("postgres transaction worker stopped during BEGIN"))??;
+        Ok(sender)
+    }
+
+    /// A transaction begun with `BEGIN` on a pooled session, so that
+    /// `PREPARE TRANSACTION 'id'` can take it off the session for a
+    /// two-phase commit.
+    pub(crate) async fn begin_two_phase_transaction(
+        &self,
+        id: String,
+    ) -> anyhow::Result<tokio::sync::mpsc::Sender<LiveTransactionMessage>> {
+        let pool = self.pool.clone();
+        let mode = self.mode;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
+
+        tokio::spawn(async move {
+            let connection = match pool.get().await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    let _ = ready_sender.send(Err(anyhow::Error::from(error)));
+                    return;
+                }
+            };
+            if let Err(error) = connection.batch_execute("BEGIN").await {
+                let _ = ready_sender.send(Err(anyhow::Error::from(error)));
+                return;
+            }
+            let mut session = SessionTransaction { connection: Some(connection), open: true };
+            let _ = ready_sender.send(Ok(()));
+
+            // A statement the server rejected aborts the transaction, and
+            // `PREPARE TRANSACTION` would then roll it back without an error.
+            let mut aborted = false;
+            let mut prepared = false;
+            while let Some(message) = receiver.recv().await {
+                match message {
+                    LiveTransactionMessage::Execute { command, reply } => {
+                        let result = match (*command).compile(Dialect::Postgres) {
+                            Ok(command) => {
+                                execute_transaction_command(PgTransaction::Session(session.client()), mode, &command)
+                                    .await
+                                    .and_then(|raw| command.finish(raw))
+                            }
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = &result {
+                            aborted |= error.is::<tokio_postgres::Error>();
+                        }
+                        let _ = reply.send(result);
+                    }
+                    LiveTransactionMessage::Prepare { reply } => {
+                        let result = if aborted {
+                            Err(anyhow!("a statement of this transaction failed, so PostgreSQL rolled it back"))
+                        } else {
+                            session
+                                .client()
+                                .batch_execute(&format!("PREPARE TRANSACTION '{id}'"))
+                                .await
+                                .map_err(prepare_failed)
+                        };
+                        prepared = result.is_ok();
+                        let _ = reply.send(result);
+                    }
+                    LiveTransactionMessage::Commit { reply } => {
+                        let sql = if prepared { format!("COMMIT PREPARED '{id}'") } else { "COMMIT".to_owned() };
+                        let result = session.finish(&pool, &sql, prepared).await;
+                        let _ = reply.send(result);
+                        return;
+                    }
+                    LiveTransactionMessage::Rollback { reply } => {
+                        let result = session.finish(&pool, &rollback_sql(&id, prepared), prepared).await;
+                        let _ = reply.send(result);
+                        return;
+                    }
+                }
+            }
+
+            // The transaction was dropped unfinished.
+            let _ = session.finish(&pool, &rollback_sql(&id, prepared), prepared).await;
         });
 
         ready_receiver.await.map_err(|_| anyhow!("postgres transaction worker stopped during BEGIN"))??;
@@ -277,8 +372,109 @@ async fn decode_stream<M>(
     Ok(items)
 }
 
+fn rollback_sql(id: &str, prepared: bool) -> String {
+    if prepared { format!("ROLLBACK PREPARED '{id}'") } else { "ROLLBACK".to_owned() }
+}
+
+fn prepare_failed(error: tokio_postgres::Error) -> anyhow::Error {
+    let disabled =
+        error.as_db_error().is_some_and(|error| error.message().contains("prepared transactions are disabled"));
+    let error = anyhow::Error::from(error);
+    if disabled {
+        error.context(
+            "PostgreSQL can't prepare transactions: set `max_prepared_transactions` above 0 (for example, to \
+             `max_connections`) and restart the server",
+        )
+    } else {
+        error
+    }
+}
+
+/// The pooled session of a two-phase transaction. Dropped while the
+/// transaction may still be open on it (its worker panicked, or finishing
+/// failed), it closes the connection instead of handing it back to the pool
+/// mid-transaction; the server then rolls back what wasn't prepared.
+struct SessionTransaction {
+    connection: Option<deadpool_postgres::Object>,
+    open: bool,
+}
+
+impl SessionTransaction {
+    fn client(&self) -> &deadpool_postgres::ClientWrapper {
+        self.connection.as_ref().expect("the session is held until the transaction ends")
+    }
+
+    /// Runs `sql`, which ends the transaction. A prepared transaction
+    /// outlives its session: when the session broke, `sql` runs again on a
+    /// fresh one.
+    async fn finish(&mut self, pool: &Pool, sql: &str, prepared: bool) -> anyhow::Result<()> {
+        let result = match self.client().batch_execute(sql).await {
+            Ok(()) => Ok(()),
+            Err(error) if prepared && self.client().is_closed() => match pool.get().await {
+                Ok(fresh) => fresh.batch_execute(sql).await.map_err(anyhow::Error::from),
+                Err(_) => Err(anyhow::Error::from(error)),
+            },
+            Err(error) => Err(anyhow::Error::from(error)),
+        };
+        self.open = result.is_err();
+        result
+    }
+}
+
+impl Drop for SessionTransaction {
+    fn drop(&mut self) {
+        if self.open
+            && let Some(connection) = self.connection.take()
+        {
+            drop(deadpool_postgres::Object::take(connection));
+        }
+    }
+}
+
+/// The transaction a statement runs in: one opened with
+/// `connection.transaction()`, or `BEGIN` sent on the session for a
+/// two-phase commit.
+#[derive(Clone, Copy)]
+enum PgTransaction<'a> {
+    Local(&'a deadpool_postgres::Transaction<'a>),
+    Session(&'a deadpool_postgres::ClientWrapper),
+}
+
+impl PgTransaction<'_> {
+    async fn prepare_cached(self, sql: &str) -> Result<tokio_postgres::Statement, tokio_postgres::Error> {
+        match self {
+            Self::Local(transaction) => transaction.prepare_cached(sql).await,
+            Self::Session(client) => client.prepare_cached(sql).await,
+        }
+    }
+
+    async fn query<T>(
+        self,
+        statement: &T,
+        params: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<tokio_postgres::Row>, tokio_postgres::Error>
+    where
+        T: ?Sized + tokio_postgres::ToStatement + Sync,
+    {
+        match self {
+            Self::Local(transaction) => transaction.query(statement, params).await,
+            Self::Session(client) => client.query(statement, params).await,
+        }
+    }
+
+    async fn execute<T>(self, statement: &T, params: &[&(dyn ToSql + Sync)]) -> Result<u64, tokio_postgres::Error>
+    where
+        T: ?Sized + tokio_postgres::ToStatement + Sync,
+    {
+        match self {
+            Self::Local(transaction) => transaction.execute(statement, params).await,
+            Self::Session(client) => client.execute(statement, params).await,
+        }
+    }
+}
+
 async fn execute_transaction_command(
-    transaction: &deadpool_postgres::Transaction<'_>,
+    transaction: PgTransaction<'_>,
     mode: PostgresMode,
     command: &CompiledTransactionCommand,
 ) -> anyhow::Result<RawTransactionOutput> {
@@ -294,7 +490,7 @@ async fn execute_transaction_command(
 }
 
 async fn execute_transaction_statement(
-    transaction: &deadpool_postgres::Transaction<'_>,
+    transaction: PgTransaction<'_>,
     mode: PostgresMode,
     command: &CompiledTransactionStatement,
 ) -> anyhow::Result<RawTransactionOutput> {
@@ -374,6 +570,21 @@ impl PgBouncerAdapter {
     pub async fn query_exists(&self, query: &str, params: &[DinocoValue]) -> anyhow::Result<bool> {
         self.inner.query_exists(query, params).await
     }
+}
+
+fn check_pool_limits(min_connections: usize, max_connections: usize) -> anyhow::Result<()> {
+    if min_connections == 0 {
+        anyhow::bail!("PostgreSQL min_connections must be greater than zero");
+    }
+    if max_connections == 0 {
+        anyhow::bail!("PostgreSQL max_connections must be greater than zero");
+    }
+    if min_connections > max_connections {
+        anyhow::bail!(
+            "PostgreSQL min_connections ({min_connections}) cannot be greater than max_connections ({max_connections})"
+        );
+    }
+    Ok(())
 }
 
 fn param_refs(params: &[DinocoValue]) -> Vec<&(dyn ToSql + Sync)> {

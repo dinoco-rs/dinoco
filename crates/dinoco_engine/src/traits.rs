@@ -18,6 +18,11 @@ use crate::{DeadpoolPostgresRow, PostgresRow};
 #[async_trait]
 pub trait DinocoEntity: Sized + Send + Sync + 'static {
     const TABLE_NAME: &'static str = "";
+    /// The databases this model lives in, in the order its reads try them:
+    /// one in a multi-database workspace, several for a model every one of
+    /// them declares the same way. Empty for a single-database project,
+    /// whose client has one database.
+    const DATABASES: &'static [&'static str] = &[];
     const FIELDS: &'static [&'static str] = &[];
     /// Columns refreshed by the database on every scalar update (`@updated_at`).
     const UPDATED_AT_FIELDS: &'static [UpdatedAtField] = &[];

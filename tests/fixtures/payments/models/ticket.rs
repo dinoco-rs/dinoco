@@ -46,5 +46,4 @@ pub struct Ticket {
 
     #[dinoco(one_to_many, foreign_key = "ticket_id", references = "id")]
     pub supports: Vec<Support>,
-
 }

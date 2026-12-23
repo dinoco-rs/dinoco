@@ -47,5 +47,4 @@ pub struct Pix {
 
     #[dinoco(one_to_many, foreign_key = "pix_id", references = "id")]
     pub supports: Vec<Support>,
-
 }

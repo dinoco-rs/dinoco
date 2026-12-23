@@ -11,5 +11,5 @@ readme.workspace = true
 keywords = ["orm", "compiler", "schema", "database", "parser"]
 
 [dependencies]
-pest = "2.8"
-pest_derive = "2.8"
+pest = "2.9"
+pest_derive = "2.9"

@@ -1,11 +1,7 @@
-use dinoco_vscode::document::{DocumentIndex, ResolvedSymbol};
+use dinoco_vscode::document::{BlockKind, DocumentIndex, ResolvedSymbol};
+use dinoco_vscode::tower_lsp_server::ls_types::Position;
 
-const SCHEMA: &str = r#"config {
-    database = "postgresql"
-    database_url = env("DATABASE_URL")
-}
-
-enum Role { USER ADMIN }
+const SCHEMA: &str = r#"enum Role { USER ADMIN }
 
 model User {
     id String @id @default(uuid())
@@ -18,7 +14,7 @@ model User {
 #[test]
 fn indexes_blocks_fields_and_attributes() {
     let index = DocumentIndex::new(SCHEMA);
-    assert_eq!(index.blocks.len(), 3);
+    assert_eq!(index.blocks.len(), 2);
     let user = index.model("User").expect("user model");
     assert_eq!(user.fields.len(), 4);
     let manager = user.field("manager").expect("manager");
@@ -48,23 +44,51 @@ fn resolves_relation_and_enum_references() {
 }
 
 #[test]
-fn type_occurrences_include_named_imports_without_mixing_external_ranges() {
-    let source = "import { Account } from \"account.dinoco\"\nmodel Session { id String @id account Account }";
+fn type_occurrences_stay_in_the_file_while_resolving_declarations_of_other_files() {
+    let source = "model Session {\n    id      String @id\n    account Account\n    owner   Account?\n}";
     let local = DocumentIndex::new(source);
-    let imported = DocumentIndex::new("model Account { id String @id }");
-    let index = local.with_external_declarations(imported.blocks);
+    let other = DocumentIndex::new("model Account { id String @id }");
+    let index = local.with_external_declarations(other.blocks);
     let account_type = index.model("Session").expect("session").field("account").expect("account").ty.range;
 
     assert_eq!(index.resolve_symbol(account_type.start), Some(ResolvedSymbol::Type("Account".to_string())));
+    // The two references of this file, never the declaration of the other one.
     assert_eq!(index.occurrences(&ResolvedSymbol::Type("Account".to_string())).len(), 2);
+    assert!(index.is_named_type("Account"));
+    assert!(!local.is_named_type("Account"));
 }
 
-const CONDITIONS: &str = r#"config {
-    database = "postgresql"
-    database_url = env("DATABASE_URL")
+#[test]
+fn indexes_database_and_workspace_blocks() {
+    let source = r#"database Main {
+    database      = "sqlite"
+    database_url  = env("DATABASE_URL")
+    models_folder = "entities"
 }
 
-enum Plan { FREE PRO }
+workspace {
+    dev {
+        database Main
+    }
+    prod {
+        with_multi_database true
+        databases [Main]
+    }
+}
+"#;
+    let index = DocumentIndex::new(source);
+    let kinds = index.blocks.iter().map(|block| block.kind).collect::<Vec<_>>();
+    assert_eq!(kinds, [BlockKind::Database, BlockKind::Workspace]);
+    assert_eq!(index.blocks[0].name.as_ref().expect("name").name, "Main");
+
+    let workspace = &index.blocks[1];
+    let names = workspace.workspaces.iter().map(|item| item.name.name.as_str()).collect::<Vec<_>>();
+    assert_eq!(names, ["dev", "prod"]);
+    assert_eq!(index.workspace_at(Position::new(8, 8)).map(|item| item.name.name.as_str()), Some("dev"));
+    assert!(index.workspace_at(Position::new(2, 4)).is_none());
+}
+
+const CONDITIONS: &str = r#"enum Plan { FREE PRO }
 
 model Account {
     id String @id

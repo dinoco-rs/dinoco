@@ -53,7 +53,7 @@ impl Backend {
 fn schema_source(backend: Backend) -> String {
     format!(
         r#"
-config {{
+database Main {{
     database = "{}"
     database_url = env("DATABASE_URL")
 }}
@@ -88,7 +88,7 @@ model BusinessReceivableTransactionSettlement {{
 }
 
 fn compile(backend: Backend) -> dinoco_compiler::Schema {
-    dinoco_compiler::compile(&schema_source(backend)).expect("schema")
+    dinoco_tests::compile_schema(&schema_source(backend)).expect("schema")
 }
 
 fn index_names(schema: &DatabaseSchema, table: &str) -> Vec<String> {
@@ -233,7 +233,7 @@ fn identifier_limit_follows_the_configured_database() {
     assert_eq!(compile(Backend::Postgres).identifier_limit(), Some(IdentifierLimit::POSTGRES));
     assert_eq!(compile(Backend::Mysql).identifier_limit(), Some(IdentifierLimit::MYSQL));
     assert_eq!(compile(Backend::Sqlite).identifier_limit(), None);
-    assert_eq!(dinoco_compiler::compile("model A {\n id Integer @id\n}").expect("schema").identifier_limit(), None);
+    assert_eq!(dinoco_tests::compile_schema("model A {\n id Integer @id\n}").expect("schema").identifier_limit(), None);
 }
 
 /// A snapshot written before 2.1.5 holds the full names, while PostgreSQL
@@ -245,7 +245,7 @@ fn legacy_postgres_snapshot_matches_the_truncated_database_after_fitting() {
     let source = |database: &str| {
         format!(
             r#"
-config {{
+database Main {{
     database = "{database}"
     database_url = env("DATABASE_URL")
 }}
@@ -261,9 +261,9 @@ model BusinessReceivableTransaction {{
 "#
         )
     };
-    let schema = dinoco_compiler::compile(&source("postgresql")).expect("schema");
+    let schema = dinoco_tests::compile_schema(&source("postgresql")).expect("schema");
     let live = desired_database_schema(&schema);
-    let mut legacy = desired_database_schema(&dinoco_compiler::compile(&source("sqlite")).expect("schema"));
+    let mut legacy = desired_database_schema(&dinoco_tests::compile_schema(&source("sqlite")).expect("schema"));
     assert!(index_names(&legacy, "business_receivable_transaction").contains(&LONG_INDEX.to_string()));
 
     let drift = plan_database_migration(&legacy, &live);
@@ -296,10 +296,8 @@ fn table_column_and_enum_names_over_the_limit_are_rejected_before_connecting() {
         ));
         fs::create_dir_all(project.join("dinoco")).expect("project");
         let enum_values = "{\n    OPEN\n}";
-        fs::write(
-            project.join("dinoco/schema.dinoco"),
-            format!(
-                "config {{\n    database = \"{}\"\n    database_url = env(\"DATABASE_URL\")\n}}\n\nenum {long_enum} {enum_values}\n\nmodel {long_model} {{\n    id Integer @id @default(autoincrement())\n    {long_field} Integer\n    kind {long_enum}\n}}\n\nmodel Short {{\n    id Integer @id @default(autoincrement())\n}}\n",
+        dinoco_tests::write_project(&project.join("dinoco"), format!(
+                "database Main {{\n    database = \"{}\"\n    database_url = env(\"DATABASE_URL\")\n}}\n\nenum {long_enum} {enum_values}\n\nmodel {long_model} {{\n    id Integer @id @default(autoincrement())\n    {long_field} Integer\n    kind {long_enum}\n}}\n\nmodel Short {{\n    id Integer @id @default(autoincrement())\n}}\n",
                 backend.provider()
             ),
         )
@@ -338,7 +336,7 @@ fn table_column_and_enum_names_over_the_limit_are_rejected_before_connecting() {
                 assert!(text.contains(&format!("enum `{long_enum}`")), "{text}");
             }
             assert!(!text.contains("could not connect") && !text.contains("Could not connect"), "{text}");
-            assert!(!project.join("dinoco/migrations").exists(), "nothing is written");
+            assert!(!project.join("dinoco/migrations/main").exists(), "nothing is written");
         }
         let _ = fs::remove_dir_all(&project);
     }
@@ -481,7 +479,7 @@ async fn connect(backend: Backend, url: &str) -> anyhow::Result<CliDatabase> {
 
 fn write_schema(project: &Path, backend: Backend) {
     fs::create_dir_all(project.join("dinoco")).expect("dinoco directory");
-    fs::write(project.join("dinoco/schema.dinoco"), schema_source(backend)).expect("schema");
+    dinoco_tests::write_project(&project.join("dinoco"), schema_source(backend)).expect("schema");
 }
 
 fn run_cli(project: &Path, database_url: &str, args: &[&str]) -> Output {
@@ -503,10 +501,10 @@ fn combined_output(output: &Output) -> String {
 }
 
 fn migration_dirs(project: &Path) -> Vec<PathBuf> {
-    let mut migrations = fs::read_dir(project.join("dinoco/migrations"))
+    let mut migrations = fs::read_dir(project.join("dinoco/migrations/main"))
         .expect("migrations")
         .map(|entry| entry.expect("migration entry").path())
-        .filter(|path| path.is_dir())
+        .filter(|path| path.is_dir() && !path.ends_with("schema"))
         .collect::<Vec<_>>();
     migrations.sort();
     migrations

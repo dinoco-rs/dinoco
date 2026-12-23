@@ -20,5 +20,4 @@ pub struct BusinessSettings {
 
     #[dinoco(one_to_one, foreign_key = "business_id", references = "id")]
     pub business: Option<Box<Business>>,
-
 }

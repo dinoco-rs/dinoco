@@ -1,19 +1,5 @@
-config {
-    database = "sqlite"
-    database_url = env("DATABASE_URL")
-}
-
-model Project {
-    id       String  @id @default(uuid())
-    name     String
-    archived Boolean @default(false)
-    tasks    Task[]  @relation(fields: [id], references: [project_id])
-}
-
-model Task {
-    id         String   @id @default(uuid())
-    project_id String?
-    title      String
-    done       Boolean  @default(false)
-    project    Project? @relation(fields: [project_id], references: [id])
+database Main {
+    database      = "sqlite"
+    database_url  = env("DATABASE_URL")
+    models_folder = "entities"
 }

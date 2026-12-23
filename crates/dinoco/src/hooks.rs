@@ -2,11 +2,13 @@ use std::future::Future;
 use std::sync::Arc;
 
 use dinoco_engine::{
-    Backend, DatabaseError, DinocoClient, DinocoSqlCompiler, DinocoValue, ExecutedQuery, InsertHook, InsertQuery,
-    QueryHooks, RowCountHook, UpsertQuery,
+    Backend, DatabaseError, DinocoSqlCompiler, DinocoValue, ExecutedQuery, InsertHook, InsertQuery, QueryHooks,
+    RowCountHook, UpsertQuery,
 };
 use futures_util::FutureExt;
 use futures_util::future::Either;
+
+use crate::{DatabaseClient, DinocoClient};
 
 /// The hooks of one client, captured together with the backend used to
 /// compile the SQL reported to them.
@@ -27,8 +29,9 @@ pub(crate) enum RowCountKind {
 type Compile<Q> = fn(&dyn DinocoSqlCompiler, Q) -> (String, Vec<DinocoValue>);
 
 impl Observer {
-    pub(crate) fn for_client(client: &DinocoClient) -> Option<Self> {
-        client.query_hooks().map(|hooks| Self { hooks, backend: client.backend.clone(), in_transaction: false })
+    /// The client's hooks, compiling SQL like `database`.
+    pub(crate) fn for_database(client: &DinocoClient, database: &DatabaseClient) -> Option<Self> {
+        client.query_hooks().map(|hooks| Self { hooks, backend: database.backend().clone(), in_transaction: false })
     }
 
     pub(crate) fn in_transaction(mut self) -> Self {

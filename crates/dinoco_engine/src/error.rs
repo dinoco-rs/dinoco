@@ -94,6 +94,82 @@ pub fn is_decode_error(error: &anyhow::Error) -> bool {
     error.chain().any(|source| source.is::<RowDecodeError>())
 }
 
+/// Whether `error` means the database couldn't be reached, rather than that
+/// it rejected the query: the server is down or unreachable, the connection
+/// dropped, timed out, or the pool had none to give. A client fallback
+/// retries only these; a constraint violation or a syntax error never moves
+/// to another database.
+pub fn is_connection_error(error: &anyhow::Error) -> bool {
+    error.chain().any(is_connection_failure)
+}
+
+fn is_connection_failure(source: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(error) = source.downcast_ref::<std::io::Error>() {
+        use std::io::ErrorKind;
+        return matches!(
+            error.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::BrokenPipe
+                | ErrorKind::TimedOut
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::AddrNotAvailable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::NetworkDown
+        );
+    }
+    if source.is::<tokio::time::error::Elapsed>() {
+        return true;
+    }
+
+    #[cfg(feature = "postgres")]
+    {
+        if let Some(error) = source.downcast_ref::<tokio_postgres::Error>() {
+            if error.is_closed() {
+                return true;
+            }
+            if let Some(error) = error.as_db_error() {
+                let code = error.code().code();
+                // Class 08 (connection exception), shutdowns, and
+                // too_many_connections.
+                return code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03" | "53300");
+            }
+            return false;
+        }
+        if let Some(error) = source.downcast_ref::<deadpool_postgres::PoolError>() {
+            return matches!(error, deadpool_postgres::PoolError::Timeout(_) | deadpool_postgres::PoolError::Closed);
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    {
+        if let Some(error) = source.downcast_ref::<deadpool_sqlite::PoolError>() {
+            return matches!(error, deadpool_sqlite::PoolError::Timeout(_) | deadpool_sqlite::PoolError::Closed);
+        }
+        if let Some(rusqlite::Error::SqliteFailure(code, _)) = source.downcast_ref::<rusqlite::Error>() {
+            return matches!(code.code, rusqlite::ErrorCode::CannotOpen | rusqlite::ErrorCode::SystemIoFailure);
+        }
+    }
+
+    #[cfg(feature = "mysql")]
+    if let Some(error) = source.downcast_ref::<mysql_async::Error>() {
+        return match error {
+            mysql_async::Error::Io(_) => true,
+            mysql_async::Error::Driver(
+                mysql_async::DriverError::ConnectionClosed | mysql_async::DriverError::PoolDisconnected,
+            ) => true,
+            // Too many connections, server shutdown.
+            mysql_async::Error::Server(error) => matches!(error.code, 1040 | 1053),
+            _ => false,
+        };
+    }
+
+    false
+}
+
 fn classify_constraint(error: &anyhow::Error) -> Option<DatabaseConstraintError> {
     for source in error.chain() {
         #[cfg(feature = "sqlite")]

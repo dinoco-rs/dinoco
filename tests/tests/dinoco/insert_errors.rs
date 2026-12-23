@@ -1,5 +1,6 @@
+use dinoco::DinocoClient;
 use dinoco::{CreateError, DatabaseConstraintError, Entity, find_many, insert_into, insert_many};
-use dinoco_engine::{Backend, DinocoAdapter, DinocoClient, SqliteAdapter};
+use dinoco_engine::{Backend, DinocoAdapter, SqliteAdapter};
 
 #[derive(Debug, Entity)]
 #[dinoco(table_name = "insert_error_account")]

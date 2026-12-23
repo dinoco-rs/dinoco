@@ -8,10 +8,10 @@
 
 use std::future::Future;
 
+use dinoco::DinocoClient;
 use dinoco::{Entity, find_first, find_many, insert_many, transaction};
 use dinoco_engine::{
-    Backend, DinocoAdapter, DinocoClient, DinocoSqlCompiler, MigrationColumnType, MySqlAdapter, PostgresAdapter,
-    SqliteAdapter,
+    Backend, DinocoAdapter, DinocoSqlCompiler, MigrationColumnType, MySqlAdapter, PostgresAdapter, SqliteAdapter,
 };
 use dinoco_tests::{column, create_table, drop_table, primary};
 

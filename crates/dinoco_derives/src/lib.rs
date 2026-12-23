@@ -588,6 +588,7 @@ fn expand_entity(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let table_name = entity_attributes.table_name.ok_or_else(|| {
         syn::Error::new_spanned(&name, "Entity requires #[dinoco(table_name = \"...\")] on the struct")
     })?;
+    let databases = entity_attributes.databases;
 
     let Data::Struct(data) = input.data else {
         return Err(syn::Error::new_spanned(name, "Entity can only be derived for structs"));
@@ -1425,6 +1426,7 @@ fn expand_entity(input: DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         #[::dinoco::async_trait]
         impl ::dinoco::DinocoEntity for #name {
             const TABLE_NAME: &'static str = #table_name;
+            const DATABASES: &'static [&'static str] = &[#(#databases),*];
             const FIELDS: &'static [&'static str] = &[#(#field_names),*];
             const UPDATED_AT_FIELDS: &'static [::dinoco::UpdatedAtField] = &[#(#updated_at_fields),*];
 
@@ -2386,6 +2388,9 @@ impl ParsedExtendField {
 #[derive(Default)]
 struct EntityAttributes {
     table_name: Option<String>,
+    /// `#[dinoco(database = "Main")]`, once per database the model lives
+    /// in, in the order its reads try them.
+    databases: Vec<String>,
     /// `#[dinoco(watch_changes)]`, written for `@@with_watch_changes`: the
     /// model implements `DinocoWatch`.
     watch_changes: bool,
@@ -2407,6 +2412,11 @@ fn parse_entity_attributes(attrs: &[syn::Attribute]) -> syn::Result<EntityAttrib
             }
             if meta.path.is_ident("watch_changes") {
                 attributes.watch_changes = true;
+                return Ok(());
+            }
+            if meta.path.is_ident("database") {
+                let value = meta.value()?.parse::<LitStr>()?;
+                attributes.databases.push(value.value());
                 return Ok(());
             }
 

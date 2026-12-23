@@ -1,7 +1,17 @@
-use dinoco_vscode::completion::{ImportCompletionContext, complete, import_completion_context};
-use dinoco_vscode::diagnostics::analyze;
+use dinoco_vscode::completion::complete;
 use dinoco_vscode::document::DocumentIndex;
-use dinoco_vscode::tower_lsp_server::ls_types::{CompletionResponse, NumberOrString, Position, Range};
+use dinoco_vscode::tower_lsp_server::ls_types::{CompletionItem, CompletionResponse, Position};
+
+fn items_at(source: &str, position: Position) -> Vec<CompletionItem> {
+    let CompletionResponse::Array(items) = complete(source, &DocumentIndex::new(source), position) else {
+        panic!("completion should return an item array");
+    };
+    items
+}
+
+fn labels(items: &[CompletionItem]) -> Vec<&str> {
+    items.iter().map(|item| item.label.as_str()).collect()
+}
 
 #[test]
 fn schema_completion_exposes_standard_and_fulltext_indexes() {
@@ -45,102 +55,6 @@ fn schema_completion_indexes_and_resolves_model_attributes() {
 }
 
 #[test]
-fn diagnostics_report_missing_and_multiple_primary_keys() {
-    let missing = "model Account {\n    email String\n}";
-    let missing_index = DocumentIndex::new(missing);
-    let diagnostics = analyze(missing, &missing_index);
-    assert!(
-        diagnostics
-            .iter()
-            .any(|item| { item.code == Some(NumberOrString::String("dinoco.missingPrimaryKey".to_string())) })
-    );
-
-    let repeated = "model Account {\n    id String @id\n    legacy String @id\n}";
-    let repeated_index = DocumentIndex::new(repeated);
-    let diagnostics = analyze(repeated, &repeated_index);
-    assert!(
-        diagnostics
-            .iter()
-            .any(|item| { item.code == Some(NumberOrString::String("dinoco.multiplePrimaryKeys".to_string())) })
-    );
-}
-
-#[test]
-fn config_completion_exposes_logger_and_postgres_pool_settings() {
-    let source = "config {\n    \n}";
-    let index = DocumentIndex::new(source);
-    let CompletionResponse::Array(items) = complete(source, &index, Position::new(1, 4)) else {
-        panic!("config completion should return an item array");
-    };
-
-    for label in ["with_logger", "min_connection", "max_connection", "replication_url"] {
-        assert!(items.iter().any(|item| item.label == label), "missing {label}");
-    }
-}
-
-#[test]
-fn diagnostics_report_ambiguous_and_invalid_pool_configs() {
-    let mixed = r#"
-config {
-    database = "postgresql"
-    database_url = env("DATABASE_URL")
-    workspace {
-        dev {
-            database = "postgresql"
-            database_url = env("DEV_DATABASE_URL")
-        }
-    }
-}
-"#;
-    let diagnostics = analyze(mixed, &DocumentIndex::new(mixed));
-    assert!(
-        diagnostics
-            .iter()
-            .filter(|item| item.code == Some(NumberOrString::String("dinoco.ambiguousConfig".to_string())))
-            .count()
-            >= 2,
-        "{diagnostics:#?}"
-    );
-
-    let invalid_pool = r#"
-config {
-    database = "postgresql"
-    database_url = env("DATABASE_URL")
-    with_logger = true
-    min_connection = 20
-    max_connection = 10
-}
-"#;
-    let diagnostics = analyze(invalid_pool, &DocumentIndex::new(invalid_pool));
-    assert!(
-        diagnostics
-            .iter()
-            .any(|item| { item.code == Some(NumberOrString::String("dinoco.invalidPoolRange".to_string())) })
-    );
-}
-
-#[test]
-fn diagnostics_require_a_now_default_for_updated_at() {
-    let schema = |field: &str| {
-        format!(
-            "config {{\n    database = \"sqlite\"\n    database_url = env(\"DATABASE_URL\")\n}}\n\nmodel Article {{\n    id String @id\n    {field}\n}}\n"
-        )
-    };
-
-    let valid = schema("updated_at DateTime @updated_at @default(now())");
-    let diagnostics = analyze(&valid, &DocumentIndex::new(&valid));
-    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
-
-    let missing = schema("updated_at DateTime @updated_at");
-    let diagnostics = analyze(&missing, &DocumentIndex::new(&missing));
-    assert!(
-        diagnostics.iter().any(|item| item.code == Some(NumberOrString::String("dinoco.schema".to_string()))
-            && item.message.contains("@updated_at on `Article.updated_at` requires @default(now())")),
-        "{diagnostics:#?}"
-    );
-}
-
-#[test]
 fn suggests_target_fields_inside_references() {
     let source = r#"model User { id String @id }
 model Token {
@@ -168,24 +82,11 @@ fn suggests_enum_defaults() {
 }
 
 #[test]
-fn suggests_main_schema_config_imports() {
-    let source = "config {\n    \n}";
-    let index = DocumentIndex::new(source);
-    let response = complete(source, &index, Position::new(1, 4));
-    let CompletionResponse::Array(items) = response else {
-        panic!("array response");
-    };
-
-    let imports = items.iter().find(|item| item.label == "imports").expect("imports completion");
-    assert_eq!(imports.insert_text.as_deref(), Some("imports = [\"${1:models/account.dinoco}\"]"));
-}
-
-#[test]
-fn imported_declarations_participate_in_model_type_completion() {
+fn declarations_of_other_files_participate_in_model_type_completion() {
     let source = "model Account {\n    session \n}";
     let local = DocumentIndex::new(source);
-    let imported = DocumentIndex::new("model Session { id String @id }\nenum SessionState { ACTIVE EXPIRED }");
-    let semantic = local.with_external_declarations(imported.blocks);
+    let others = DocumentIndex::new("model Session { id String @id }\nenum SessionState { ACTIVE EXPIRED }");
+    let semantic = local.with_external_declarations(others.blocks);
     let CompletionResponse::Array(items) = complete(source, &semantic, Position::new(1, 12)) else {
         panic!("completion array");
     };
@@ -195,30 +96,79 @@ fn imported_declarations_participate_in_model_type_completion() {
 }
 
 #[test]
-fn recognizes_symbol_completion_only_with_a_complete_import_path() {
-    let source = "import {  } from \"./entities.dinoco\"";
-    assert_eq!(
-        import_completion_context(source, Position::new(0, 9)),
-        Some(ImportCompletionContext::Symbols { path: Some("./entities.dinoco".to_string()) })
-    );
+fn the_root_of_a_file_offers_databases_workspaces_models_and_enums() {
+    let items = items_at("\n", Position::new(0, 0));
+    assert_eq!(labels(&items), ["database", "workspace", "model", "enum"]);
 
-    let incomplete = "import {  } from \"./missing";
-    assert_eq!(
-        import_completion_context(incomplete, Position::new(0, 9)),
-        Some(ImportCompletionContext::Symbols { path: None })
-    );
+    let database = &items[0];
+    let snippet = database.insert_text.as_deref().expect("database snippet");
+    assert!(snippet.starts_with("database ${1:Main} {"), "{snippet}");
+    assert!(snippet.contains("models_folder = \"${4:entities}\""), "{snippet}");
 }
 
 #[test]
-fn recognizes_import_path_completion_ranges() {
-    let source = "import { Account } from \"./ent\"";
-    let context = import_completion_context(source, Position::new(0, 30)).expect("import path context");
-    assert_eq!(
-        context,
-        ImportCompletionContext::Path {
-            fragment: "./ent".to_string(),
-            replace: Range::new(Position::new(0, 25), Position::new(0, 30)),
-            quoted: true,
-        }
-    );
+fn database_blocks_offer_their_settings() {
+    let source = "database Main {\n    \n}";
+    let items = items_at(source, Position::new(1, 4));
+    let labels = labels(&items);
+
+    for label in [
+        "database",
+        "database_url",
+        "models_folder",
+        "connection",
+        "prefix",
+        "replication_url",
+        "read_replicas",
+        "fallback",
+        "transform",
+        "snowflake_node_id",
+    ] {
+        assert!(labels.contains(&label), "missing {label}: {labels:?}");
+    }
+    for removed in ["with_logger", "min_connection", "max_connection", "imports", "workspace"] {
+        assert!(!labels.contains(&removed), "{removed} was removed: {labels:?}");
+    }
+
+    let replicas = items.iter().find(|item| item.label == "read_replicas").expect("read_replicas");
+    assert!(replicas.insert_text.as_deref().expect("snippet").contains("{ database_url = env("));
+}
+
+#[test]
+fn database_settings_offer_their_values() {
+    let at_end = |source: &str| {
+        let line = source.lines().nth(1).expect("setting line");
+        items_at(source, Position::new(1, line.encode_utf16().count() as u32))
+    };
+
+    let engines = at_end("database Main {\n    database = \n}");
+    assert_eq!(labels(&engines), ["postgresql", "mysql", "sqlite"]);
+    assert_eq!(engines[0].insert_text.as_deref(), Some("\"postgresql\""));
+
+    let connections = at_end("database Main {\n    connection = \n}");
+    assert_eq!(labels(&connections), ["direct", "pgbouncer"]);
+
+    let url = at_end("database Main {\n    replication_url = \n}");
+    assert_eq!(url[0].insert_text.as_deref(), Some("env(\"${1:DATABASE_URL}\")"));
+
+    let transform = at_end("database Main {\n    transform = \n}");
+    assert_eq!(transform[0].insert_text.as_deref(), Some("{ file_name = \"${1:transform.rs}\" }"));
+
+    assert!(at_end("database Main {\n    models_folder = \n}").is_empty());
+}
+
+#[test]
+fn the_workspace_block_offers_workspaces_then_their_databases() {
+    let source = "database Main {\n    database = \"sqlite\"\n    fallback Standby\n}\ndatabase Standby {\n    database = \"sqlite\"\n}\ndatabase Billing {\n    database = \"sqlite\"\n}\nworkspace {\n    \n}";
+    let outside = items_at(source, Position::new(11, 4));
+    assert_eq!(labels(&outside), ["workspace"]);
+
+    let source = source.replace("workspace {\n    \n}", "workspace {\n    dev {\n        \n    }\n}");
+    let entries = items_at(&source, Position::new(12, 8));
+    assert_eq!(labels(&entries), ["database", "with_multi_database", "databases"]);
+
+    let source = source.replace("dev {\n        \n", "dev {\n        databases [\n");
+    let databases = items_at(&source, Position::new(12, 19));
+    // A fallback only runs in place of its primary, so no workspace lists it.
+    assert_eq!(labels(&databases), ["Main", "Billing"]);
 }

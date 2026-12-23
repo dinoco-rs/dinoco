@@ -92,7 +92,7 @@ impl Backend {
         }
     }
 
-    fn is_mysql(&self) -> bool {
+    pub fn is_mysql(&self) -> bool {
         #[cfg(feature = "mysql")]
         return matches!(self, Backend::Mysql(_));
         #[cfg(not(feature = "mysql"))]
@@ -101,7 +101,47 @@ impl Backend {
 
     pub async fn begin_transaction(&self) -> anyhow::Result<crate::TransactionExecutor> {
         let sender = with_adapter!(self, adapter => boxed(adapter.begin_live_transaction()).await?);
-        Ok(crate::TransactionExecutor { sender, mysql: self.is_mysql() })
+        Ok(crate::TransactionExecutor::started(sender, self.is_mysql()))
+    }
+
+    /// Whether a transaction of this database can be prepared for a
+    /// two-phase commit: PostgreSQL (`PREPARE TRANSACTION`, which needs
+    /// `max_prepared_transactions` above 0) and MySQL (XA). SQLite can't.
+    pub fn supports_two_phase(&self) -> bool {
+        match self {
+            #[cfg(feature = "sqlite")]
+            Backend::Sqlite(_) => false,
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(_) | Backend::PgBouncer(_) => true,
+            #[cfg(feature = "mysql")]
+            Backend::Mysql(_) => true,
+        }
+    }
+
+    /// Begins a transaction that [`TransactionExecutor::prepare`] can
+    /// prepare under `id`, the global transaction id (at most 64 ASCII
+    /// letters, digits, `-` or `_`). On SQLite, which can't prepare, it is an
+    /// ordinary transaction.
+    ///
+    /// Committed without preparing, it commits in one phase.
+    pub async fn begin_two_phase_transaction(&self, id: String) -> anyhow::Result<crate::TransactionExecutor> {
+        if id.is_empty()
+            || id.len() > 64
+            || !id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        {
+            anyhow::bail!("`{id}` is not a valid two-phase transaction id");
+        }
+        let sender = match self {
+            #[cfg(feature = "sqlite")]
+            Backend::Sqlite(adapter) => boxed(adapter.begin_live_transaction()).await?,
+            #[cfg(feature = "postgres")]
+            Backend::Postgres(adapter) => boxed(adapter.begin_two_phase_transaction(id)).await?,
+            #[cfg(feature = "postgres")]
+            Backend::PgBouncer(adapter) => boxed(adapter.inner().begin_two_phase_transaction(id)).await?,
+            #[cfg(feature = "mysql")]
+            Backend::Mysql(adapter) => boxed(adapter.begin_two_phase_transaction(id)).await?,
+        };
+        Ok(crate::TransactionExecutor::started(sender, self.is_mysql()))
     }
 
     /// The SQL compiler of this backend's database.
@@ -250,7 +290,9 @@ impl Backend {
     /// it: it reads named time zones from tables that may not be loaded.
     #[doc(hidden)]
     pub async fn time_zone_supported(&self, zone: chrono_tz::Tz) -> anyhow::Result<bool> {
+        // Irrefutable when MySQL is the only backend compiled in.
         #[cfg(feature = "mysql")]
+        #[allow(irrefutable_let_patterns)]
         if let Backend::Mysql(adapter) = self {
             return adapter.time_zone_supported(zone).await;
         }

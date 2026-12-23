@@ -11,6 +11,7 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+use dinoco::DinocoClient;
 use dinoco::chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use dinoco::chrono_tz::America::New_York;
 use dinoco::chrono_tz::Asia::Tokyo;
@@ -20,8 +21,8 @@ use dinoco::{
     find_many, insert_into, insert_many, remove_test_methods, setup_test_methods, transaction,
 };
 use dinoco_engine::{
-    Backend, CreateEnumMigration, DinocoAdapter, DinocoClient, DinocoSqlCompiler, DropEnumMigration,
-    MigrationColumnType, MySqlAdapter, PostgresAdapter, SqliteAdapter,
+    Backend, CreateEnumMigration, DinocoAdapter, DinocoSqlCompiler, DropEnumMigration, MigrationColumnType,
+    MySqlAdapter, PostgresAdapter, SqliteAdapter,
 };
 use dinoco_tests::{column, create_table, drop_table, nullable, primary};
 
@@ -913,11 +914,10 @@ async fn several_aggregates(client: DinocoClient) -> anyhow::Result<()> {
         "a grouped pluck on `ag_order` can only be ordered by the grouped or an aggregated field, not by `tip`"
     );
 
-    // A cursor picks the rows, in a transaction too.
+    // A filter picks the rows, in a transaction too.
     let (amount, orders) = transaction(&client, |tx| async move {
         Ok(find_many::<Order>()
-            .order_by(|x| x.id.asc())
-            .after(("o3",))
+            .where_(|x| x.id.gt("o3"))
             .pluck(|x| x.amount.sum())
             .pluck(|x| x.id.count())
             .read_in_primary()

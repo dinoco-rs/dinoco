@@ -93,54 +93,43 @@ impl Schema {
         })
     }
 
-    /// Longest identifier the configured database keeps, or `None` when it
-    /// has no limit (SQLite) or no database is configured.
+    /// Longest identifier the schema's database keeps, or `None` when it has
+    /// no limit (SQLite) or the schema has no database.
     pub fn identifier_limit(&self) -> Option<IdentifierLimit> {
-        let database = self.config()?.entries.iter().find(|entry| entry.key == "database")?;
-        match &database.value {
-            ConfigValue::String(value) | ConfigValue::Ident(value) => match value.as_str() {
-                "postgresql" | "postgres" => Some(IdentifierLimit::POSTGRES),
-                "mysql" => Some(IdentifierLimit::MYSQL),
-                _ => None,
-            },
-            _ => None,
+        match self.config()?.kind()? {
+            DatabaseKind::Postgresql => Some(IdentifierLimit::POSTGRES),
+            DatabaseKind::Mysql => Some(IdentifierLimit::MYSQL),
+            DatabaseKind::Sqlite => None,
         }
     }
 
-    pub fn config_imports(&self) -> impl Iterator<Item = &ConfigImport> {
-        self.config().into_iter().flat_map(|config| config.imports.iter())
-    }
-
-    pub fn workspaces(&self) -> impl Iterator<Item = &WorkspaceConfig> {
-        self.config().into_iter().flat_map(|config| config.workspaces.iter())
-    }
-
-    pub fn workspace(&self, name: &str) -> Option<&WorkspaceConfig> {
-        self.workspaces().find(|workspace| workspace.name == name)
-    }
-
-    /// Returns a schema whose effective config is the selected workspace.
-    ///
-    /// Models and enums are shared by every workspace. Consumers that operate on
-    /// one database at a time can use this method and continue reading
-    /// `Schema::config().entries` as before.
-    pub fn for_workspace(&self, name: &str) -> Option<Self> {
-        let entries = self.workspace(name)?.entries.clone();
-        let mut schema = self.clone();
-        let config = schema.items.iter_mut().find_map(|item| match item {
-            SchemaItem::Config(config) => Some(config),
+    /// The `database` blocks of `schema.dinoco`.
+    pub fn databases(&self) -> impl Iterator<Item = &DatabaseBlock> {
+        self.items.iter().filter_map(|item| match item {
+            SchemaItem::Database(database) => Some(database),
             _ => None,
-        })?;
-        config.entries = entries;
-        config.workspaces.clear();
-        Some(schema)
+        })
+    }
+
+    /// The `workspace` block of `schema.dinoco`.
+    pub fn workspace_block(&self) -> Option<&WorkspaceBlock> {
+        self.items.iter().find_map(|item| match item {
+            SchemaItem::Workspace(workspace) => Some(workspace),
+            _ => None,
+        })
     }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SchemaItem {
+    /// `import { ... } from "..."`, removed in v3: parsed only to report it.
     Import(Import),
+    /// The settings of the database a compiled schema belongs to. A
+    /// `config { ... }` block in a file (removed in v3) parses into one too,
+    /// only to report it.
     Config(ConfigBlock),
+    Database(DatabaseBlock),
+    Workspace(WorkspaceBlock),
     Enum(EnumDef),
     Model(Model),
 }
@@ -152,17 +141,148 @@ pub struct Import {
     pub origin: SourceOrigin,
 }
 
+/// The settings a compiled schema runs with: the entries of its `database`
+/// block. [`Project::compile_database`](crate::Project::compile_database)
+/// adds one to every schema it compiles.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigBlock {
+    /// The database's name; empty for a removed `config { ... }` block.
+    pub name: String,
     pub entries: Vec<ConfigEntry>,
-    pub workspaces: Vec<WorkspaceConfig>,
-    pub imports: Vec<ConfigImport>,
     pub origin: SourceOrigin,
 }
 
+impl ConfigBlock {
+    pub fn entry(&self, key: &str) -> Option<&ConfigEntry> {
+        self.entries.iter().find(|entry| entry.key == key)
+    }
+
+    /// The database kind, with `postgres` read as PostgreSQL.
+    pub fn kind(&self) -> Option<DatabaseKind> {
+        self.entry("database").and_then(|entry| entry.value.as_str()).and_then(DatabaseKind::parse)
+    }
+}
+
+/// `database Name { ... }` in `schema.dinoco`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ConfigImport {
-    pub path: String,
+pub struct DatabaseBlock {
+    pub name: String,
+    pub entries: Vec<ConfigEntry>,
+    pub origin: SourceOrigin,
+}
+
+impl DatabaseBlock {
+    pub fn entry(&self, key: &str) -> Option<&ConfigEntry> {
+        self.entries.iter().find(|entry| entry.key == key)
+    }
+
+    /// A string or identifier setting: `prefix = "billing"`, `fallback Replica`.
+    pub fn text(&self, key: &str) -> Option<&str> {
+        self.entry(key).and_then(|entry| entry.value.as_str())
+    }
+
+    /// The variable an `env("...")` setting names.
+    pub fn env(&self, key: &str) -> Option<&str> {
+        self.entry(key).and_then(|entry| entry.value.as_env())
+    }
+
+    pub fn kind(&self) -> Option<DatabaseKind> {
+        self.text("database").and_then(DatabaseKind::parse)
+    }
+
+    /// `direct` or `pgbouncer`; PostgreSQL only, `direct` when omitted.
+    pub fn connection(&self) -> &str {
+        self.text("connection").unwrap_or("direct")
+    }
+
+    pub fn models_folder(&self) -> Option<&str> {
+        self.text("models_folder")
+    }
+
+    pub fn prefix(&self) -> Option<&str> {
+        self.text("prefix")
+    }
+
+    pub fn fallback(&self) -> Option<&str> {
+        self.text("fallback")
+    }
+
+    /// `transform = { file_name = "..." }`, relative to `dinoco/`.
+    pub fn transform_file(&self) -> Option<&str> {
+        match &self.entry("transform")?.value {
+            ConfigValue::Object(entries) => {
+                entries.iter().find(|entry| entry.key == "file_name").and_then(|entry| entry.value.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn read_replicas(&self) -> Vec<ReadReplica> {
+        let Some(ConfigValue::Array(values)) = self.entry("read_replicas").map(|entry| &entry.value) else {
+            return Vec::new();
+        };
+        values
+            .iter()
+            .filter_map(|value| match value {
+                ConfigValue::Object(entries) => {
+                    let env = |key: &str| {
+                        entries.iter().find(|entry| entry.key == key).and_then(|entry| entry.value.as_env())
+                    };
+                    Some(ReadReplica {
+                        database_url_env: env("database_url")?.to_string(),
+                        replication_url_env: env("replication_url").map(str::to_string),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The name of the database's folders and modules: `BillingDb` is
+    /// `billing_db`, in `dinoco/migrations/billing_db/`.
+    pub fn snake_name(&self) -> String {
+        snake_case(&self.name)
+    }
+}
+
+/// One entry of a database's `read_replicas`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadReplica {
+    pub database_url_env: String,
+    pub replication_url_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DatabaseKind {
+    Postgresql,
+    Mysql,
+    Sqlite,
+}
+
+impl DatabaseKind {
+    /// `postgresql` (or `postgres`), `mysql`, or `sqlite`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "postgresql" | "postgres" => Some(Self::Postgresql),
+            "mysql" => Some(Self::Mysql),
+            "sqlite" => Some(Self::Sqlite),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgresql => "postgresql",
+            Self::Mysql => "mysql",
+            Self::Sqlite => "sqlite",
+        }
+    }
+}
+
+/// `workspace { ... }` in `schema.dinoco`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceBlock {
+    pub workspaces: Vec<WorkspaceConfig>,
     pub origin: SourceOrigin,
 }
 
@@ -171,6 +291,29 @@ pub struct WorkspaceConfig {
     pub name: String,
     pub entries: Vec<ConfigEntry>,
     pub origin: SourceOrigin,
+}
+
+impl WorkspaceConfig {
+    pub fn entry(&self, key: &str) -> Option<&ConfigEntry> {
+        self.entries.iter().find(|entry| entry.key == key)
+    }
+
+    /// `with_multi_database true`.
+    pub fn is_multi_database(&self) -> bool {
+        matches!(self.entry("with_multi_database").map(|entry| &entry.value), Some(ConfigValue::Boolean(true)))
+    }
+
+    /// The databases the workspace runs, in order: its `database`, or its
+    /// `databases [...]`.
+    pub fn database_names(&self) -> Vec<&str> {
+        if let Some(name) = self.entry("database").and_then(|entry| entry.value.as_str()) {
+            return vec![name];
+        }
+        match self.entry("databases").map(|entry| &entry.value) {
+            Some(ConfigValue::Array(values)) => values.iter().filter_map(ConfigValue::as_str).collect(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -189,6 +332,62 @@ pub enum ConfigValue {
     Boolean(bool),
     Integer(i64),
     Ident(String),
+}
+
+impl ConfigValue {
+    /// A string or an identifier.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) | Self::Ident(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The variable of an `env("...")`.
+    pub fn as_env(&self) -> Option<&str> {
+        match self {
+            Self::Env(name) => Some(name),
+            _ => None,
+        }
+    }
+}
+
+/// `BillingDb` and `billing-db` are `billing_db`.
+pub fn snake_case(name: &str) -> String {
+    let mut out = String::new();
+    let mut previous_lower = false;
+    for character in name.chars() {
+        if character.is_ascii_uppercase() {
+            if previous_lower && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(character.to_ascii_lowercase());
+            previous_lower = false;
+        } else if character == '-' || character == ' ' {
+            if !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+            previous_lower = false;
+        } else {
+            out.push(character);
+            previous_lower = character.is_ascii_lowercase() || character.is_ascii_digit();
+        }
+    }
+    out
+}
+
+/// `billing` and `billing_db` are `Billing` and `BillingDb`.
+pub fn pascal_case(name: &str) -> String {
+    name.split(|character: char| character == '_' || character == '-' || character == ' ')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut characters = part.chars();
+            match characters.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + characters.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -13,7 +13,7 @@ use dinoco_engine::{
 async fn sqlite_introspection_preserves_typed_defaults_without_false_diffs() -> anyhow::Result<()> {
     let path = temp_database("typed-defaults");
     let adapter = SqliteAdapter::new(path.to_string_lossy().to_string()).await.map_err(anyhow::Error::msg)?;
-    let schema = dinoco_compiler::compile(DEFAULTS_SCHEMA)?;
+    let schema = dinoco_tests::compile_schema(DEFAULTS_SCHEMA)?;
 
     for migration in generate_create_table_migrations(&schema) {
         adapter.execute(&adapter.compile_create_table_migration(migration), &[]).await?;
@@ -23,7 +23,7 @@ async fn sqlite_introspection_preserves_typed_defaults_without_false_diffs() -> 
     let unchanged = plan_schema_migration(&schema, &current);
     assert!(unchanged.steps.is_empty(), "an unchanged schema must not produce migration steps: {unchanged:#?}");
 
-    let changed_schema = dinoco_compiler::compile(CHANGED_DEFAULTS_SCHEMA)?;
+    let changed_schema = dinoco_tests::compile_schema(CHANGED_DEFAULTS_SCHEMA)?;
     let changed = plan_schema_migration(&changed_schema, &current);
     let altered = changed
         .steps
@@ -49,7 +49,7 @@ async fn sqlite_introspection_preserves_typed_defaults_without_false_diffs() -> 
 async fn sqlite_introspection_preserves_explicit_and_relation_indexes_without_false_diffs() -> anyhow::Result<()> {
     let path = temp_database("indexes");
     let adapter = SqliteAdapter::new(path.to_string_lossy().to_string()).await.map_err(anyhow::Error::msg)?;
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model User {
             id    Integer @id @default(autoincrement())
@@ -286,7 +286,7 @@ async fn every_sqlite_pool_connection_enforces_foreign_keys() -> anyhow::Result<
 }
 
 const DEFAULTS_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -304,7 +304,7 @@ model Defaults {
 "#;
 
 const CHANGED_DEFAULTS_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }

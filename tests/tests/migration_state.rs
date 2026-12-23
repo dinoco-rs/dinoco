@@ -17,7 +17,7 @@ fn generate_rejects_unilateral_relation_before_creating_migration_state() {
     let generate = run_cli(&project, &db_path, &["migrate", "generate"], &[]);
     assert!(!generate.status.success(), "{}", combined_output(&generate));
     assert!(combined_output(&generate).to_ascii_lowercase().contains("relation"));
-    assert!(!project.join("dinoco/migrations").exists());
+    assert!(!project.join("dinoco/migrations/main").exists());
     assert!(!db_path.exists());
 }
 
@@ -283,7 +283,7 @@ fn legacy_migration_layout_and_history_are_adopted() {
     let project = temp_project("legacy-layout-adoption");
     write_project_schema(&project, ACCOUNT_ID_ONLY_SCHEMA);
     let db_path = project.join("dev.sqlite");
-    let migration = project.join("dinoco/migrations/001_legacy");
+    let migration = project.join("dinoco/migrations/main/001_legacy");
     fs::create_dir_all(&migration).expect("legacy migration directory");
     fs::write(migration.join("migration.sql"), "CREATE TABLE account (id TEXT PRIMARY KEY NOT NULL);")
         .expect("legacy migration.sql");
@@ -335,7 +335,7 @@ fn missing_checksum_table_for_new_custom_history_is_an_integrity_error() {
     let project = temp_project("missing-custom-checksum-table");
     write_project_schema(&project, CUSTOM_TABLE_SCHEMA);
     let db_path = project.join("dev.sqlite");
-    let migration = project.join("dinoco/migrations/001_custom");
+    let migration = project.join("dinoco/migrations/main/001_custom");
     fs::create_dir_all(&migration).expect("migration dir");
     let up_path = migration.join("up.sql");
     fs::write(&up_path, "CREATE TABLE custom_table (id TEXT PRIMARY KEY NOT NULL);").expect("up.sql");
@@ -387,7 +387,7 @@ fn missing_checksum_row_is_an_integrity_error_not_a_legacy_migration() {
     let project = temp_project("missing-checksum-row");
     write_project_schema(&project, CUSTOM_TABLE_SCHEMA);
     let db_path = project.join("dev.sqlite");
-    let migration = project.join("dinoco/migrations/001_custom");
+    let migration = project.join("dinoco/migrations/main/001_custom");
     fs::create_dir_all(&migration).expect("migration dir");
     let up_path = migration.join("up.sql");
     fs::write(&up_path, "CREATE TABLE custom_table (id TEXT PRIMARY KEY NOT NULL);").expect("up.sql");
@@ -416,7 +416,7 @@ fn old_generated_sqlite_artifact_can_be_replayed_applied_and_checksummed() {
     let project = temp_project("old-generated-artifact");
     write_project_schema(&project, EMPTY_SCHEMA);
     let migration_name = "001_old_generated";
-    let migration = project.join("dinoco/migrations").join(migration_name);
+    let migration = project.join("dinoco/migrations/main").join(migration_name);
     fs::create_dir_all(&migration).expect("migration dir");
     let old_up_sql = format!(
         "CREATE TABLE IF NOT EXISTS dinoco_migrations (
@@ -457,7 +457,7 @@ fn legacy_history_replay_cannot_attach_an_external_sqlite_database() {
     write_project_schema(&project, EMPTY_SCHEMA);
     let db_path = project.join("dev.sqlite");
     let attached_path = project.join("must-not-be-created.sqlite");
-    let migration = project.join("dinoco/migrations/001_unsafe");
+    let migration = project.join("dinoco/migrations/main/001_unsafe");
     fs::create_dir_all(&migration).expect("migration dir");
     let attached_sql_path = attached_path.to_string_lossy().replace('\'', "''");
     fs::write(
@@ -486,7 +486,7 @@ fn generate_rejects_pending_or_inconsistently_ordered_local_history() {
     let pending_project = temp_project("pending-generate");
     write_project_schema(&pending_project, ACCOUNT_ID_ONLY_SCHEMA);
     let pending_db = pending_project.join("dev.sqlite");
-    let pending = pending_project.join("dinoco/migrations/001_pending");
+    let pending = pending_project.join("dinoco/migrations/main/001_pending");
     fs::create_dir_all(&pending).expect("pending dir");
     fs::write(pending.join("up.sql"), "CREATE TABLE account (id TEXT PRIMARY KEY NOT NULL);").expect("up.sql");
 
@@ -498,7 +498,7 @@ fn generate_rejects_pending_or_inconsistently_ordered_local_history() {
     write_project_schema(&order_project, EMPTY_SCHEMA);
     let order_db = order_project.join("dev.sqlite");
     for name in ["001_pending", "002_applied"] {
-        let migration = order_project.join("dinoco/migrations").join(name);
+        let migration = order_project.join("dinoco/migrations/main").join(name);
         fs::create_dir_all(&migration).expect("migration dir");
         fs::write(migration.join("up.sql"), "").expect("up.sql");
     }
@@ -524,7 +524,7 @@ fn generate_repairs_applied_history_drift_before_leaving_pending_migrations_for_
     let initial = run_cli(&project, &db_path, &["migrate", "generate"], &[]);
     assert_success(&initial);
 
-    let pending = project.join("dinoco/migrations/999_pending_location");
+    let pending = project.join("dinoco/migrations/main/999_pending_location");
     fs::create_dir_all(&pending).expect("pending dir");
     fs::write(pending.join("up.sql"), "CREATE TABLE location (id INTEGER PRIMARY KEY NOT NULL);")
         .expect("pending up.sql");
@@ -603,7 +603,7 @@ fn sqlite_migration_failure_rolls_back_every_statement_and_history_record() {
     let project = temp_project("atomic-run");
     write_project_schema(&project, EMPTY_SCHEMA);
     let db_path = project.join("dev.sqlite");
-    let migration = project.join("dinoco/migrations/001_broken");
+    let migration = project.join("dinoco/migrations/main/001_broken");
     fs::create_dir_all(&migration).expect("migration dir");
     fs::write(
         migration.join("up.sql"),
@@ -625,7 +625,7 @@ fn run_records_custom_migration_only_after_its_sql_succeeds() {
     let project = temp_project("custom-history");
     write_project_schema(&project, CUSTOM_TABLE_SCHEMA);
     let db_path = project.join("dev.sqlite");
-    let migration = project.join("dinoco/migrations/001_custom");
+    let migration = project.join("dinoco/migrations/main/001_custom");
     fs::create_dir_all(&migration).expect("migration dir");
     fs::write(migration.join("up.sql"), "CREATE TABLE custom_table (id TEXT PRIMARY KEY NOT NULL);").expect("up.sql");
 
@@ -649,7 +649,7 @@ fn concurrent_runners_apply_a_custom_migration_exactly_once() {
     let project = temp_project("concurrent-run");
     write_project_schema(&project, EMPTY_SCHEMA);
     let db_path = project.join("dev.sqlite");
-    let migration = project.join("dinoco/migrations/001_events");
+    let migration = project.join("dinoco/migrations/main/001_events");
     fs::create_dir_all(&migration).expect("migration dir");
     fs::write(
         migration.join("up.sql"),
@@ -682,6 +682,7 @@ async fn concurrent_conflicting_migrations_reject_the_loser_without_mixing_schem
     let project = temp_project("concurrent-conflicting-checksums");
     let db_path = project.join("dev.sqlite");
     let config = RuntimeConfig {
+        name: "Main".into(),
         database: Database::Sqlite,
         postgres_connection: PostgresConnection::Direct,
         database_url: db_path.to_string_lossy().to_string(),
@@ -745,6 +746,7 @@ async fn later_legacy_checksum_bootstrap_cannot_replace_the_original_hash() {
     drop(conn);
 
     let db = CliDatabase::connect(&RuntimeConfig {
+        name: "Main".into(),
         database: Database::Sqlite,
         postgres_connection: PostgresConnection::Direct,
         database_url: db_path.to_string_lossy().to_string(),
@@ -782,7 +784,7 @@ fn safe_sqlite_pragma_in_custom_migration_is_validated_before_apply() {
     let project = temp_project("custom-safe-pragma");
     write_project_schema(&project, CUSTOM_TABLE_SCHEMA);
     let db_path = project.join("dev.sqlite");
-    let migration = project.join("dinoco/migrations/001_custom");
+    let migration = project.join("dinoco/migrations/main/001_custom");
     fs::create_dir_all(&migration).expect("migration dir");
     fs::write(
         migration.join("up.sql"),
@@ -802,7 +804,7 @@ fn custom_migration_preserves_crlf_bytes_inside_string_literals() {
     let project = temp_project("custom-crlf-literal");
     write_project_schema(&project, EMPTY_SCHEMA);
     let db_path = project.join("dev.sqlite");
-    let migration = project.join("dinoco/migrations/001_crlf");
+    let migration = project.join("dinoco/migrations/main/001_crlf");
     fs::create_dir_all(&migration).expect("migration dir");
     let up_path = migration.join("up.sql");
     fs::write(
@@ -835,7 +837,7 @@ fn sqlite_migration_cannot_disable_foreign_key_enforcement() {
     let project = temp_project("unsafe-foreign-key-pragma");
     write_project_schema(&project, EMPTY_SCHEMA);
     let db_path = project.join("dev.sqlite");
-    let migration = project.join("dinoco/migrations/001_unsafe_pragma");
+    let migration = project.join("dinoco/migrations/main/001_unsafe_pragma");
     fs::create_dir_all(&migration).expect("migration dir");
     fs::write(
         migration.join("up.sql"),
@@ -859,7 +861,7 @@ fn custom_migration_cannot_mutate_dinoco_history_metadata() {
     let initial = run_cli(&project, &db_path, &["migrate", "generate"], &[]);
     assert_success(&initial);
 
-    let tamper = project.join("dinoco/migrations/999_tamper");
+    let tamper = project.join("dinoco/migrations/main/999_tamper");
     fs::create_dir_all(&tamper).expect("tamper migration");
     fs::write(
         tamper.join("up.sql"),
@@ -1005,7 +1007,7 @@ fn generated_up_sql_bootstraps_legacy_checksums_when_applied_directly() {
     let project = temp_project("legacy-direct-bootstrap");
     write_project_schema(&project, LEGACY_AND_NEW_SCHEMA);
     let first_db = project.join("first.sqlite");
-    let legacy_migration = project.join("dinoco/migrations/001_legacy");
+    let legacy_migration = project.join("dinoco/migrations/main/001_legacy");
     fs::create_dir_all(&legacy_migration).expect("legacy migration");
     fs::write(legacy_migration.join("up.sql"), "CREATE TABLE legacy_table (id TEXT PRIMARY KEY NOT NULL);")
         .expect("legacy up.sql");
@@ -1234,6 +1236,7 @@ async fn sqlite_introspection_preserves_typed_defaults() {
     let project = temp_project("defaults");
     let db_path = project.join("defaults.sqlite");
     let db = CliDatabase::connect(&RuntimeConfig {
+        name: "Main".into(),
         database: Database::Sqlite,
         postgres_connection: PostgresConnection::Direct,
         database_url: db_path.to_string_lossy().to_string(),
@@ -1323,7 +1326,7 @@ fn assert_default(table: &DatabaseTable, column: &str, expected: Option<Migratio
 
 fn write_project_schema(project: &Path, schema: &str) {
     fs::create_dir_all(project.join("dinoco")).expect("dinoco dir");
-    fs::write(project.join("dinoco/schema.dinoco"), schema).expect("schema");
+    dinoco_tests::write_project(&project.join("dinoco"), schema).expect("schema");
 }
 
 fn run_cli(project: &Path, db_path: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
@@ -1353,7 +1356,7 @@ fn combined_output(output: &Output) -> String {
 }
 
 fn migration_dirs(project: &Path) -> Vec<PathBuf> {
-    let mut migrations = fs::read_dir(project.join("dinoco/migrations"))
+    let mut migrations = fs::read_dir(project.join("dinoco/migrations/main"))
         .expect("migrations")
         .map(|entry| entry.expect("migration").path())
         .filter(|path| path.is_dir())
@@ -1404,7 +1407,7 @@ fn temp_project(name: &str) -> PathBuf {
 }
 
 const THREE_TABLE_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
     snowflake_node_id = env("NODE_ID")
@@ -1430,7 +1433,7 @@ model Address {
 "#;
 
 const FOUR_TABLE_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
     snowflake_node_id = env("NODE_ID")
@@ -1460,7 +1463,7 @@ model Location {
 "#;
 
 const UNILATERAL_RELATION_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
     snowflake_node_id = env("NODE_ID")
@@ -1477,14 +1480,14 @@ model Business {
 "#;
 
 const EMPTY_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
 "#;
 
 const CUSTOM_TABLE_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1495,7 +1498,7 @@ model CustomTable {
 "#;
 
 const ACCOUNT_ID_ONLY_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1506,7 +1509,7 @@ model Account {
 "#;
 
 const ACCOUNT_WITH_REQUIRED_NAME_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1518,7 +1521,7 @@ model Account {
 "#;
 
 const SQLITE_REBUILD_INITIAL_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1534,7 +1537,7 @@ model Item {
 "#;
 
 const SQLITE_REBUILD_DESIRED_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1555,7 +1558,7 @@ model Item {
 "#;
 
 const SQLITE_REBUILD_FINAL_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1571,7 +1574,7 @@ model Item {
 "#;
 
 const SQLITE_ENUM_INITIAL_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1588,7 +1591,7 @@ model Item {
 "#;
 
 const SQLITE_ENUM_DESIRED_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1604,7 +1607,7 @@ model Item {
 "#;
 
 const SQLITE_STRING_ID_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1615,7 +1618,7 @@ model Account {
 "#;
 
 const SQLITE_INTEGER_ID_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1626,7 +1629,7 @@ model Account {
 "#;
 
 const SQLITE_RELATIONS_INITIAL_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1653,7 +1656,7 @@ model Node {
 "#;
 
 const SQLITE_RELATIONS_DESIRED_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1680,7 +1683,7 @@ model Node {
 "#;
 
 const CHECKSUM_PLACEHOLDER_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1692,7 +1695,7 @@ model Account {
 "#;
 
 const RELATED_TABLES_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1710,7 +1713,7 @@ model AChild {
 "#;
 
 const PARENT_FIRST_RELATED_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }
@@ -1728,7 +1731,7 @@ model ZChild {
 "#;
 
 const LEGACY_AND_NEW_SCHEMA: &str = r#"
-config {
+database Main {
     database = "sqlite"
     database_url = env("DATABASE_URL")
 }

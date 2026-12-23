@@ -4,11 +4,12 @@
 
 use std::sync::{Arc, Mutex};
 
+use dinoco::DinocoClient;
 use dinoco::chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use dinoco::{
     DinocoEnum, Entity, find_first, find_many, insert_into, insert_many, serde_json, setup_test_methods, update_many,
 };
-use dinoco_engine::{Backend, DinocoAdapter, DinocoClient, SqliteAdapter};
+use dinoco_engine::{Backend, DinocoAdapter, SqliteAdapter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, DinocoEnum)]
 enum Plan {

@@ -36,9 +36,9 @@ Request bodies:
 
 ## Running one
 
-The entities and the database connection in each `dinoco/` folder are generated
-from that app's `dinoco/schema.dinoco`. Generate and apply the migration, then
-start the server:
+Each app declares its database in `dinoco/schema.dinoco` and its models in
+`dinoco/entities/`; the Rust entities and the connection in `dinoco/` are
+generated from them. Generate and apply the migration, then start the server:
 
 ```bash
 cd examples/axum          # or actix-web, or tower

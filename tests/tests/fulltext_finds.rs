@@ -1,5 +1,6 @@
+use dinoco::DinocoClient;
 use dinoco::{Entity, find_and_update, find_first, find_many, insert_many};
-use dinoco_engine::{Backend, DinocoAdapter, DinocoClient, MigrationColumnType, SqliteAdapter};
+use dinoco_engine::{Backend, DinocoAdapter, MigrationColumnType, SqliteAdapter};
 use dinoco_tests::{column, create_table, nullable, primary};
 
 #[derive(Debug, Entity)]
@@ -30,7 +31,7 @@ pub struct Article {
 #[tokio::test]
 async fn fulltext_is_available_in_every_find_builder() -> anyhow::Result<()> {
     let (client, path) = client("all-find-builders").await?;
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("sqlite test") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("sqlite test") };
 
     create_table(
         adapter,

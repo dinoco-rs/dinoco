@@ -14,13 +14,14 @@ use std::sync::{Arc, Mutex};
 
 use dinoco::chrono::NaiveDate;
 
+use dinoco::DinocoClient;
 use dinoco::{
     CreateError, Entity, EntityExtend, TransactionError, count, find_first, find_many, insert_into, insert_many,
     remove_test_methods, setup_test_methods, transaction,
 };
 use dinoco_engine::{
-    Backend, CreateIndexMigration, DinocoAdapter, DinocoClient, DinocoSqlCompiler, MigrationColumnType,
-    MigrationDefault, MigrationIndex, MigrationIndexKind, MySqlAdapter, PostgresAdapter, SqliteAdapter,
+    Backend, CreateIndexMigration, DinocoAdapter, DinocoSqlCompiler, MigrationColumnType, MigrationDefault,
+    MigrationIndex, MigrationIndexKind, MySqlAdapter, PostgresAdapter, SqliteAdapter,
 };
 use dinoco_tests::{column, create_table, default, drop_table, nullable, primary};
 
@@ -319,7 +320,7 @@ async fn conflicts_on_other_indexes(client: DinocoClient) -> anyhow::Result<()> 
         .execute(&client)
         .await;
 
-    if matches!(client.backend, Backend::Mysql(_)) {
+    if matches!(client.databases()[0].backend(), Backend::Mysql(_)) {
         // MySQL has no conflict target: any duplicate key is skipped, and the
         // row can't be found again by the email.
         skipped?;
@@ -555,7 +556,11 @@ async fn hooks(client: DinocoClient) -> anyhow::Result<()> {
     let inserts = inserts.lock().unwrap();
     let finds = finds.lock().unwrap();
     assert_eq!(inserts.len(), 2);
-    let clause = if matches!(client.backend, Backend::Mysql(_)) { "ON DUPLICATE KEY UPDATE" } else { "ON CONFLICT" };
+    let clause = if matches!(client.databases()[0].backend(), Backend::Mysql(_)) {
+        "ON DUPLICATE KEY UPDATE"
+    } else {
+        "ON CONFLICT"
+    };
     assert!(inserts.iter().all(|(_, sql)| sql.contains(clause)), "{inserts:?}");
     assert_eq!(finds.len(), 2);
     assert_eq!(finds[0].0, Some(1));

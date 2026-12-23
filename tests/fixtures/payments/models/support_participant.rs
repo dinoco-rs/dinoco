@@ -37,5 +37,4 @@ pub struct SupportParticipant {
 
     #[dinoco(one_to_many, foreign_key = "participant_id", references = "id")]
     pub messages: Vec<SupportMessage>,
-
 }

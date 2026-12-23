@@ -4,7 +4,7 @@ use dinoco_engine::MigrationIndexKind;
 
 #[test]
 fn desired_schema_indexes_explicit_fields_primary_keys_and_every_foreign_key() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model User {
             tenant Integer @unique
@@ -122,9 +122,9 @@ fn desired_schema_indexes_explicit_fields_primary_keys_and_every_foreign_key() {
 #[test]
 fn fulltext_indexes_are_native_only_on_postgres_and_mysql() {
     for database in ["postgresql", "mysql"] {
-        let schema = dinoco_compiler::compile(&format!(
+        let schema = dinoco_tests::compile_schema(&format!(
             r#"
-            config {{
+            database Main {{
                 database = "{database}"
                 database_url = env("DATABASE_URL")
             }}
@@ -153,9 +153,9 @@ fn fulltext_indexes_are_native_only_on_postgres_and_mysql() {
         assert!(plan.steps.iter().any(|step| matches!(step, MigrationStep::CreateIndex(_))));
     }
 
-    let sqlite = dinoco_compiler::compile(
+    let sqlite = dinoco_tests::compile_schema(
         r#"
-        config {
+        database Main {
             database = "sqlite"
             database_url = env("DATABASE_URL")
         }
@@ -178,9 +178,9 @@ fn fulltext_indexes_are_native_only_on_postgres_and_mysql() {
 
 #[test]
 fn composite_model_attributes_drive_columns_and_indexes() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-        config {
+        database Main {
             database = "postgresql"
             database_url = env("DATABASE_URL")
         }
@@ -235,7 +235,7 @@ fn composite_model_attributes_drive_columns_and_indexes() {
 
 #[test]
 fn planner_creates_and_drops_explicit_indexes() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
         model User {
             id    Integer @id

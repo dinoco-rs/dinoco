@@ -1,5 +1,6 @@
+use dinoco::DinocoClient;
 use dinoco::{Entity, insert_into};
-use dinoco_engine::{Backend, DinocoAdapter, DinocoClient, MigrationColumnType, MigrationDefault, SqliteAdapter};
+use dinoco_engine::{Backend, DinocoAdapter, MigrationColumnType, MigrationDefault, SqliteAdapter};
 use dinoco_tests::{column, create_table, default, nullable, primary};
 
 #[derive(Debug, Entity)]
@@ -29,7 +30,7 @@ pub struct Token {
 #[tokio::test]
 async fn relation_counts_only_appear_when_included() -> anyhow::Result<()> {
     let (client, path) = client("relation-counts").await?;
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("sqlite test") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("sqlite test") };
     create_table(
         adapter,
         "count_user",

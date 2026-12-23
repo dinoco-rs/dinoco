@@ -3,8 +3,9 @@
 //! the target (`#[dinoco(one_to_one, inverse)]`). Both sides are boxed, as the
 //! generated models are, because each struct contains the other.
 
+use dinoco::DinocoClient;
 use dinoco::{Entity, find_first, find_many, insert_into};
-use dinoco_engine::{Backend, DinocoAdapter, DinocoClient, MigrationColumnType, SqliteAdapter};
+use dinoco_engine::{Backend, DinocoAdapter, MigrationColumnType, SqliteAdapter};
 use dinoco_tests::{column, create_table, primary};
 
 #[derive(Debug, Clone, Entity)]
@@ -87,7 +88,7 @@ async fn inserting_the_non_owning_side_inserts_and_binds_the_owner() -> anyhow::
 }
 
 async fn create_tables(client: &DinocoClient) -> anyhow::Result<()> {
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("sqlite test") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("sqlite test") };
 
     create_table(
         adapter,

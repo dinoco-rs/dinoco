@@ -23,5 +23,4 @@ pub struct Anonymous {
 
     #[dinoco(one_to_many, foreign_key = "anonymous_id", references = "id")]
     pub support_participants: Vec<SupportParticipant>,
-
 }

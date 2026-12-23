@@ -31,5 +31,4 @@ pub struct Profit {
 
     #[dinoco(one_to_many, foreign_key = "profit_id", references = "id")]
     pub payment_links: Vec<PaymentLink>,
-
 }

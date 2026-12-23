@@ -1,5 +1,6 @@
+use dinoco::DinocoClient;
 use dinoco::{AtomicUpdateError, DinocoEnum, Entity, find_first, find_many, insert_into, insert_many};
-use dinoco_engine::{Backend, DinocoAdapter, DinocoClient, MigrationColumnType, MigrationDefault, SqliteAdapter};
+use dinoco_engine::{Backend, DinocoAdapter, MigrationColumnType, MigrationDefault, SqliteAdapter};
 use dinoco_tests::{column, create_table, default, nullable, primary};
 
 #[derive(Debug, Entity)]
@@ -347,7 +348,7 @@ async fn replicas_serve_finds_while_primary_reads_and_find_and_update_stay_on_pr
 }
 
 async fn adapter_count(client: &DinocoClient, sql: &str) -> anyhow::Result<i64> {
-    match &client.backend {
+    match client.databases()[0].backend() {
         Backend::Sqlite(adapter) => adapter.query_count(sql, &[]).await,
         _ => unreachable!("sqlite test"),
     }

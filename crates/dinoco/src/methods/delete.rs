@@ -4,23 +4,26 @@ use std::marker::PhantomData;
 use dinoco_engine::{DeleteQuery, DinocoEntity, DinocoProjection, DinocoRowModel, FindWhere, PluckValue};
 use futures_util::TryFutureExt;
 
-use crate::{DeleteError, Field, MutationExecutor, single_field};
+use crate::{DeleteError, Field, MutationExecutor, Route, single_field};
 pub struct DeleteNeedsWhere;
 pub struct DeleteReady;
 
 pub struct Delete<M, State = DeleteNeedsWhere> {
     conditions: Vec<FindWhere>,
+    fallback: bool,
     marker: PhantomData<fn() -> (M, State)>,
 }
 
 pub struct DeleteReturning<M, S> {
     conditions: Vec<FindWhere>,
+    fallback: bool,
     marker: PhantomData<fn() -> (M, S)>,
 }
 
 pub struct DeletePluck<M, T> {
     conditions: Vec<FindWhere>,
     field: &'static str,
+    fallback: bool,
     marker: PhantomData<fn() -> (M, T)>,
 }
 
@@ -28,7 +31,7 @@ pub fn delete<M>() -> Delete<M>
 where
     M: DinocoEntity,
 {
-    Delete { conditions: Vec::new(), marker: PhantomData }
+    Delete { conditions: Vec::new(), fallback: false, marker: PhantomData }
 }
 
 impl<M> Delete<M, DeleteNeedsWhere>
@@ -41,7 +44,7 @@ where
     {
         self.conditions.push(callback(M::Where::default()));
 
-        Delete { conditions: self.conditions, marker: PhantomData }
+        Delete { conditions: self.conditions, fallback: self.fallback, marker: PhantomData }
     }
 }
 
@@ -62,7 +65,7 @@ where
     where
         S: DinocoProjection<M>,
     {
-        DeleteReturning { conditions: self.conditions, marker: PhantomData }
+        DeleteReturning { conditions: self.conditions, fallback: self.fallback, marker: PhantomData }
     }
 
     /// Deletes the matching rows and returns a single column back instead of
@@ -74,13 +77,22 @@ where
     {
         let field = callback(M::Where::default()).field_name();
 
-        DeletePluck { conditions: self.conditions, field, marker: PhantomData }
+        DeletePluck { conditions: self.conditions, field, fallback: self.fallback, marker: PhantomData }
+    }
+
+    /// Lets this write move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
     }
 
     pub async fn execute<C>(self, client: C) -> anyhow::Result<()>
     where
         C: MutationExecutor,
     {
+        let client = client.routed(Route::of::<M>(self.fallback))?;
         let query = DeleteQuery { table: M::TABLE_NAME, conditions: self.conditions, returning: None };
 
         client.delete(query).await.map_err(DeleteError::from_database)?;
@@ -105,10 +117,19 @@ where
         DeleteReturningTransform { inner: self, transform: callback }
     }
 
+    /// Lets this write move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
+    }
+
     pub async fn execute<C>(self, client: C) -> anyhow::Result<Vec<S>>
     where
         C: MutationExecutor,
     {
+        let client = client.routed(Route::of::<M>(self.fallback))?;
         let query = DeleteQuery { table: M::TABLE_NAME, conditions: self.conditions, returning: Some(S::FIELDS) };
 
         client.delete_returning::<S>(query).await.map_err(|error| DeleteError::from_database(error).into())
@@ -120,10 +141,19 @@ where
     M: DinocoEntity,
     PluckValue<T>: DinocoRowModel,
 {
+    /// Lets this write move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
+    }
+
     pub async fn execute<C>(self, client: C) -> anyhow::Result<Vec<T>>
     where
         C: MutationExecutor,
     {
+        let client = client.routed(Route::of::<M>(self.fallback))?;
         let fields = single_field(self.field, <M as DinocoEntity>::FIELDS);
         let query = DeleteQuery { table: M::TABLE_NAME, conditions: self.conditions, returning: Some(fields) };
 

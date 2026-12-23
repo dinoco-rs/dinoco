@@ -5,13 +5,14 @@ Dinoco provides first-class editing and database workflows for `.dinoco` schemas
 ## Language intelligence
 
 - Live local diagnostics plus complete project validation on save
-- Circular-safe, cached indexing of every reachable imported schema
-- Context-aware completion for import paths, imported models/enums, scalar types, defaults, relations, local keys, referenced keys, and referential actions
+- Cached indexing of each database's `models_folder`: every `.dinoco` file of a folder sees the models and enums of the others
+- `schema.dinoco` checked as the CLI reads it: `database` blocks, fallbacks, workspaces and models folders
+- Context-aware completion for `database` and `workspace` blocks, scalar types, defaults, relations, local keys, referenced keys, and referential actions
 - Hover documentation for types, fields, attributes, generators, configuration, and relation behavior
 - Cross-file go to definition, find references, safe rename, symbol outline, folding, and smart selection ranges
 - Semantic highlighting that reflects each identifier's real role (type declaration vs. reference, field, enum member, attribute) on top of the base TextMate grammar
 - Formatting powered by the same formatter used by the Dinoco toolchain, and configurable from VS Code settings
-- Quick fixes for incomplete configuration and close type-name typos
+- Quick fixes for a missing `database` block and close type-name typos
 
 ## Database workflows
 
@@ -48,7 +49,7 @@ produces the same output. It's configurable from VS Code settings:
 ```
 
 - `dinoco.formatter.maxWidth`: maximum line width before the formatter breaks
-  supported expressions (long import lists, attributes with named arguments
+  supported expressions (attributes with named arguments
   such as `@relation(...)`) into multiple lines.
 - `dinoco.formatter.useTabs` / `dinoco.formatter.useSpaces`: choose the
   indentation character. **These are mutually exclusive** — enabling one

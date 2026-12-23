@@ -47,5 +47,4 @@ pub struct PaymentLink {
 
     #[dinoco(one_to_many, foreign_key = "payment_link_id", references = "id")]
     pub supports: Vec<Support>,
-
 }

@@ -230,6 +230,9 @@ impl SqliteAdapter {
                                 });
                                 let _ = reply.send(result);
                             }
+                            LiveTransactionMessage::Prepare { reply } => {
+                                let _ = reply.send(Err(crate::cannot_prepare()));
+                            }
                             LiveTransactionMessage::Commit { reply } => {
                                 let result = transaction.commit().map_err(anyhow::Error::from);
                                 let _ = reply.send(result);

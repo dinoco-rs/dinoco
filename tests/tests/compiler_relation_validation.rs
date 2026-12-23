@@ -1,4 +1,4 @@
-use dinoco_compiler::compile;
+use dinoco_tests::compile_schema as compile;
 
 #[test]
 fn rejects_declarations_that_would_be_ambiguous_or_silently_miscompiled() {
@@ -37,10 +37,10 @@ fn rejects_declarations_that_would_be_ambiguous_or_silently_miscompiled() {
         ),
         (
             r#"
-            config { database = "sqlite" database = "mysql" }
+            database Main { database = "sqlite" database = "mysql" database_url = env("URL") }
             model User { id Integer @id }
             "#,
-            "Config key `database` is declared more than once",
+            "`database` is declared more than once in database `Main`",
         ),
     ] {
         let error = compile(schema).expect_err(expected);
@@ -52,7 +52,7 @@ fn rejects_declarations_that_would_be_ambiguous_or_silently_miscompiled() {
 fn rejects_relation_when_target_model_has_no_opposite_field() {
     let error = compile(
         r#"
-        config {
+        database Main {
             database          = "sqlite"
             database_url      = env("DATABASE_URL")
             snowflake_node_id = env("NODE_ID")
@@ -233,7 +233,7 @@ fn rejects_a_self_relation_without_a_distinct_opposite_side() {
 fn rejects_snowflake_without_a_non_empty_node_id_env() {
     let missing = compile(
         r#"
-        config {
+        database Main {
             database = "sqlite"
             database_url = env("DATABASE_URL")
         }
@@ -248,7 +248,7 @@ fn rejects_snowflake_without_a_non_empty_node_id_env() {
 
     let empty = compile(
         r#"
-        config {
+        database Main {
             database = "sqlite"
             database_url = env("DATABASE_URL")
             snowflake_node_id = env("")
@@ -260,7 +260,7 @@ fn rejects_snowflake_without_a_non_empty_node_id_env() {
         "#,
     )
     .expect_err("an empty environment-variable name is not usable");
-    assert!(empty.message.contains("cannot be empty"), "{empty}");
+    assert!(empty.message.contains("The variable of `snowflake_node_id` in database `Main` can't be empty"), "{empty}");
 }
 
 #[test]

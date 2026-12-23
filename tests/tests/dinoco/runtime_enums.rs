@@ -11,13 +11,13 @@
 
 use std::future::Future;
 
+use dinoco::DinocoClient;
 use dinoco::{
     DinocoRuntimeEnum, DinocoValue, Entity, IntoUpdateValue, count, delete_many, exists, find_and_update, find_first,
     find_many, insert_into, insert_many, transaction, update, update_many,
 };
 use dinoco_engine::{
-    Backend, DinocoAdapter, DinocoClient, DinocoSqlCompiler, MigrationColumnType, MySqlAdapter, PostgresAdapter,
-    SqliteAdapter,
+    Backend, DinocoAdapter, DinocoSqlCompiler, MigrationColumnType, MySqlAdapter, PostgresAdapter, SqliteAdapter,
 };
 use dinoco_tests::{column, create_table, drop_table, nullable, primary};
 

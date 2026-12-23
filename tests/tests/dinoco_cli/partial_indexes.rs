@@ -307,7 +307,7 @@ async fn the_test_ambient_creates_partial_indexes() -> anyhow::Result<()> {
     let directory = std::env::temp_dir().join(format!("dinoco-partial-ambient-{}-{}", std::process::id(), monotonic()));
     fs::create_dir_all(directory.join("dinoco"))?;
     let schema = directory.join("dinoco/schema.dinoco");
-    fs::write(&schema, schema_source(Backend::Sqlite, MODELS))?;
+    dinoco_tests::write_project(&directory.join("dinoco"), schema_source(Backend::Sqlite, MODELS))?;
 
     let client = dinoco::TestAmbient::new().schema(&schema).create().await?;
     let insert = |id: &str, deleted_at: &str| {
@@ -319,7 +319,7 @@ async fn the_test_ambient_creates_partial_indexes() -> anyhow::Result<()> {
     let execute = |sql: String| {
         let client = &client;
         async move {
-            match &client.backend {
+            match client.databases()[0].backend() {
                 dinoco_engine::Backend::Sqlite(adapter) => adapter.execute(&sql, &[]).await,
                 _ => unreachable!("the test ambient is SQLite"),
             }
@@ -338,7 +338,7 @@ async fn the_test_ambient_creates_partial_indexes() -> anyhow::Result<()> {
 
 fn schema_source(backend: Backend, models: &str) -> String {
     format!(
-        "config {{\n    database = \"{}\"\n    database_url = env(\"DATABASE_URL\")\n}}\n{models}",
+        "database Main {{\n    database = \"{}\"\n    database_url = env(\"DATABASE_URL\")\n}}\n{models}",
         backend.provider()
     )
 }
@@ -415,7 +415,7 @@ async fn connect(backend: Backend, url: &str) -> anyhow::Result<CliDatabase> {
 
 fn write_schema(project: &Path, backend: Backend, models: &str) {
     fs::create_dir_all(project.join("dinoco")).expect("dinoco directory");
-    fs::write(project.join("dinoco/schema.dinoco"), schema_source(backend, models)).expect("schema");
+    dinoco_tests::write_project(&project.join("dinoco"), schema_source(backend, models)).expect("schema");
 }
 
 fn run_cli(project: &Path, database_url: &str, args: &[&str]) -> Output {
@@ -437,10 +437,10 @@ fn combined_output(output: &Output) -> String {
 }
 
 fn migration_dirs(project: &Path) -> Vec<PathBuf> {
-    let mut migrations = fs::read_dir(project.join("dinoco/migrations"))
+    let mut migrations = fs::read_dir(project.join("dinoco/migrations/main"))
         .expect("migrations")
         .map(|entry| entry.expect("migration entry").path())
-        .filter(|path| path.is_dir())
+        .filter(|path| path.is_dir() && !path.ends_with("schema"))
         .collect::<Vec<_>>();
     migrations.sort();
     migrations

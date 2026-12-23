@@ -1,0 +1,7 @@
+model Task {
+    id         String   @id @default(uuid())
+    project_id String?
+    title      String
+    done       Boolean  @default(false)
+    project    Project? @relation(fields: [project_id], references: [id])
+}

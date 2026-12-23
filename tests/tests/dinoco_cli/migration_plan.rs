@@ -114,9 +114,9 @@ fn plan_rejects_ambiguous_table_rename_and_falls_back_to_drop_and_create() {
 
 #[test]
 fn plan_detects_dropped_column_with_existing_rows_as_destructive() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-            config {
+            database Main {
                 database = "sqlite"
                 database_url = env("DATABASE_URL")
             }
@@ -174,9 +174,9 @@ fn plan_detects_dropped_column_with_existing_rows_as_destructive() {
 
 #[test]
 fn plan_detects_added_required_column_on_populated_table_as_destructive() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-            config {
+            database Main {
                 database = "sqlite"
                 database_url = env("DATABASE_URL")
             }
@@ -229,9 +229,9 @@ fn plan_detects_added_required_column_on_populated_table_as_destructive() {
 
 #[test]
 fn plan_detects_optional_field_becoming_required_as_destructive() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-            config {
+            database Main {
                 database = "sqlite"
                 database_url = env("DATABASE_URL")
             }
@@ -266,9 +266,9 @@ fn plan_detects_optional_field_becoming_required_as_destructive() {
 
 #[test]
 fn plan_detects_required_field_becoming_optional_as_safe_alter() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-            config {
+            database Main {
                 database = "sqlite"
                 database_url = env("DATABASE_URL")
             }
@@ -303,9 +303,9 @@ fn plan_detects_required_field_becoming_optional_as_safe_alter() {
 
 #[test]
 fn plan_detects_enum_additions_and_removals() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-            config {
+            database Main {
                 database = "postgresql"
                 database_url = env("DATABASE_URL")
             }
@@ -337,9 +337,9 @@ fn plan_detects_enum_additions_and_removals() {
 /// falls back to a plain drop + create, each with its own warning.
 #[test]
 fn plan_treats_enum_rename_as_drop_and_create_when_only_values_match() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-            config {
+            database Main {
                 database = "postgresql"
                 database_url = env("DATABASE_URL")
             }
@@ -373,9 +373,9 @@ fn plan_treats_enum_rename_as_drop_and_create_when_only_values_match() {
 
 #[test]
 fn desired_schema_includes_enum_columns_defaults_and_many_to_many_join_tables() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-            config {
+            database Main {
                 database = "postgresql"
                 database_url = env("DATABASE_URL")
             }
@@ -410,7 +410,7 @@ fn desired_schema_includes_enum_columns_defaults_and_many_to_many_join_tables() 
 
 #[test]
 fn desired_schema_keeps_model_acronyms_together_in_table_names() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
             model BusinessCNAE {
                 id String @id
@@ -433,9 +433,9 @@ fn desired_schema_keeps_model_acronyms_together_in_table_names() {
 
 #[test]
 fn desired_schema_uses_relation_names_to_disambiguate_repeated_many_to_many_relations() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-            config {
+            database Main {
                 database = "postgresql"
                 database_url = env("DATABASE_URL")
             }
@@ -460,7 +460,7 @@ fn desired_schema_uses_relation_names_to_disambiguate_repeated_many_to_many_rela
 
 #[test]
 fn relation_field_unique_is_materialized_on_its_single_foreign_key_column() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
             model User {
                 id      Integer  @id
@@ -485,9 +485,9 @@ fn relation_field_unique_is_materialized_on_its_single_foreign_key_column() {
 
 #[test]
 fn desired_schema_includes_relation_foreign_key_actions() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-            config {
+            database Main {
                 database = "postgresql"
                 database_url = env("DATABASE_URL")
             }
@@ -516,9 +516,9 @@ fn desired_schema_includes_relation_foreign_key_actions() {
 
 #[test]
 fn plan_detects_column_rename_without_data_loss() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-            config {
+            database Main {
                 database = "sqlite"
                 database_url = env("DATABASE_URL")
             }
@@ -631,9 +631,9 @@ fn plan_detects_relation_add_remove_and_referential_action_changes() {
 
 #[test]
 fn desired_schema_supports_all_relation_shapes() {
-    let schema = dinoco_compiler::compile(
+    let schema = dinoco_tests::compile_schema(
         r#"
-            config {
+            database Main {
                 database = "postgresql"
                 database_url = env("DATABASE_URL")
             }

@@ -200,9 +200,9 @@ async fn an_empty_database_needs_no_confirmation() -> anyhow::Result<()> {
 #[test]
 fn workspaces_must_be_chosen_without_a_terminal() -> anyhow::Result<()> {
     let project = sqlite_project("workspaces")?;
-    fs::write(
-        project.join("dinoco/schema.dinoco"),
-        "config {\n    workspace {\n        dev {\n            database = \"sqlite\"\n            database_url = env(\"DEV_URL\")\n        }\n        prod {\n            database = \"sqlite\"\n            database_url = env(\"PROD_URL\")\n        }\n    }\n}\n\nmodel Kept {\n    id String @id\n}\n",
+    dinoco_tests::write_project(
+        &project.join("dinoco"),
+        "database Dev {\n    database = \"sqlite\"\n    database_url = env(\"DEV_URL\")\n}\ndatabase Prod {\n    database = \"sqlite\"\n    database_url = env(\"PROD_URL\")\n}\nworkspace {\n    dev { database Dev }\n    prod { database Prod }\n}\n\nmodel Kept {\n    id String @id\n}\n",
     )?;
     let output = Command::new(env!("CARGO_BIN_EXE_dinoco_cli"))
         .args(["db", "reset", "--non-interactive"])
@@ -225,9 +225,9 @@ fn sqlite_project(label: &str) -> anyhow::Result<PathBuf> {
 }
 
 fn write_sqlite_schema(project: &Path) -> anyhow::Result<()> {
-    fs::write(
-        project.join("dinoco/schema.dinoco"),
-        "config {\n    database = \"sqlite\"\n    database_url = env(\"DATABASE_URL\")\n}\n\nmodel Kept {\n    id String @id\n}\n",
+    dinoco_tests::write_project(
+        &project.join("dinoco"),
+        "database Main {\n    database = \"sqlite\"\n    database_url = env(\"DATABASE_URL\")\n}\n\nmodel Kept {\n    id String @id\n}\n",
     )?;
     Ok(())
 }

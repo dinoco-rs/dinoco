@@ -4,7 +4,6 @@
 	"scopeName": "source.dinoco",
 	"patterns": [
 		{ "include": "#comments" },
-		{ "include": "#import_statement" },
 		{ "include": "#strings" },
 		{ "include": "#model_declaration" },
 		{ "include": "#config_declaration" },
@@ -38,36 +37,6 @@
 			"end": "\"",
 			"name": "string.quoted.double.dinoco"
 		},
-		"import_statement": {
-			"name": "meta.import.dinoco",
-			"begin": "^\\s*(import)\\b",
-			"beginCaptures": {
-				"1": { "name": "keyword.control.import.dinoco" }
-			},
-			"end": "(?<=\")",
-			"patterns": [
-				{ "include": "#comments" },
-				{ "include": "#strings" },
-				{
-					"match": "\\b(from)\\b",
-					"captures": {
-						"1": { "name": "keyword.control.import.dinoco" }
-					}
-				},
-				{
-					"match": "[{}]",
-					"name": "punctuation.section.braces.dinoco"
-				},
-				{
-					"match": ",",
-					"name": "punctuation.separator.comma.dinoco"
-				},
-				{
-					"match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b",
-					"name": "entity.name.type.import.dinoco"
-				}
-			]
-		},
 		"model_declaration": {
 			"match": "^\\s*(model)(\\s+([A-Za-z][a-zA-Z0-9_]*))?",
 			"captures": {
@@ -83,8 +52,13 @@
 			}
 		},
 		"config_declaration": {
-			"match": "^\\s*(config|workspace)\\b",
-			"name": "keyword.control.config.dinoco"
+			"comment": "`database Name { ... }` and `workspace { ... }` in schema.dinoco.",
+			"match": "^\\s*(?:(database)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\{)|(workspace)\\b)",
+			"captures": {
+				"1": { "name": "keyword.control.config.dinoco" },
+				"2": { "name": "entity.name.type.class.dinoco" },
+				"3": { "name": "keyword.control.config.dinoco" }
+			}
 		},
 		"workspace_entry_declaration": {
 			"comment": "Named sub-blocks inside a workspace { ... } block, e.g. dev { ... } / prod { ... }.",

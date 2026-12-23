@@ -1,9 +1,10 @@
+use dinoco::DinocoClient;
 use dinoco::{
     AtomicUpdateError, CreateError, DatabaseConstraintError, Entity, TransactionContext, TransactionError, count,
     delete, delete_many, find_and_update, find_first, find_many, insert_into, insert_many, transaction,
     transaction_with_error, update, update_many,
 };
-use dinoco_engine::{Backend, DinocoAdapter, DinocoClient, MigrationColumnType, SqliteAdapter};
+use dinoco_engine::{Backend, DinocoAdapter, MigrationColumnType, SqliteAdapter};
 use dinoco_tests::{column, create_table, nullable, primary};
 
 #[derive(Debug, Entity)]
@@ -139,7 +140,7 @@ async fn transaction_closure_classifies_update_and_delete_errors_and_rolls_back(
             .is_none()
     );
 
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("sqlite transaction test") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("sqlite transaction test") };
     adapter
         .execute(
             "CREATE TRIGGER reject_transaction_account_delete BEFORE DELETE ON transaction_account BEGIN SELECT RAISE(ABORT, 'delete rejected'); END",
@@ -452,7 +453,7 @@ async fn transaction_reads_reject_a_context_used_after_its_closure() -> anyhow::
 }
 
 async fn create_business_table(client: &DinocoClient) -> anyhow::Result<()> {
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("sqlite transaction test") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("sqlite transaction test") };
     create_table(
         adapter,
         "transaction_business",
@@ -466,7 +467,7 @@ async fn create_business_table(client: &DinocoClient) -> anyhow::Result<()> {
 }
 
 async fn create_blog_tables(client: &DinocoClient) -> anyhow::Result<()> {
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("sqlite transaction test") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("sqlite transaction test") };
     create_table(
         adapter,
         "transaction_author",

@@ -1,6 +1,7 @@
 mod aggregate;
+mod client;
+mod connect;
 mod count;
-mod cursor;
 mod error;
 mod fields;
 mod hooks;
@@ -18,10 +19,10 @@ mod update;
 #[cfg(feature = "watch")]
 mod watch;
 
-/// Everything `dinoco/transform.rs` uses — `DinocoTransformer`, `Schema`,
-/// `Model`, `Enum`, `Field`, `Variant`, `Relation`, `ImplBlock`, `ImplMethod`,
-/// `Visibility`, `Receiver`, `RustType` and the `quote!` macro — so a project
-/// only depends on `dinoco`:
+/// Everything `dinoco/transform.rs` uses — `DinocoTransformer`, `Transformer`,
+/// the syntax tree of the generated code (`Schema`, `Model`, `Field`, `Enum`,
+/// `Attribute`, `Type`, `ImplBlock`, `Method`, ...) and the `quote!` macro — so
+/// a project only depends on `dinoco`:
 ///
 /// ```ignore
 /// use dinoco::codegen::*;
@@ -30,6 +31,16 @@ mod watch;
 pub mod codegen {
     pub use dinoco_codegen::prelude;
     pub use dinoco_codegen::prelude::*;
+}
+
+/// What the Dinoco runner (`dinoco/.runner/`) calls besides the seed: the
+/// schema compiler and the code generator, so the runner depends on `dinoco`
+/// alone, the same `dinoco` as the application.
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub mod __runner {
+    pub use dinoco_codegen;
+    pub use dinoco_compiler;
 }
 
 pub use anyhow;
@@ -41,8 +52,9 @@ pub use dinoco_engine::{__dinoco_mysql, __dinoco_pluck_column, __dinoco_postgres
 pub use serde;
 
 pub use aggregate::*;
+pub use client::{DatabaseClient, DatabaseName, DinocoClient, Route};
+pub use connect::{Connect, DatabaseOptions, DatabaseSpec};
 pub use count::*;
-pub use cursor::*;
 pub use error::*;
 pub use fields::*;
 pub(crate) use hooks::*;

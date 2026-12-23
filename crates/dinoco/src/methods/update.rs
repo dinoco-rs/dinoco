@@ -11,19 +11,21 @@ use crate::{
     DinocoRelationValue, Field, IntoUpdateSets, has_many_to_many_update_sets, load_update_matches, single_field,
 };
 use crate::{
-    MutationExecutor, UpdateError, duplicate_update_field, execute_relation_update_sets, split_update_sets,
+    MutationExecutor, Route, UpdateError, duplicate_update_field, execute_relation_update_sets, split_update_sets,
     touch_updated_at,
 };
 
 pub struct Update<M> {
     sets: Vec<UpdateSet>,
     conditions: Vec<FindWhere>,
+    fallback: bool,
     marker: PhantomData<M>,
 }
 
 pub struct UpdateReturning<M, S> {
     sets: Vec<UpdateSet>,
     conditions: Vec<FindWhere>,
+    fallback: bool,
     marker: PhantomData<fn() -> (M, S)>,
 }
 
@@ -31,7 +33,7 @@ pub fn update<M>() -> Update<M>
 where
     M: DinocoEntity,
 {
-    Update { sets: Vec::new(), conditions: Vec::new(), marker: PhantomData }
+    Update { sets: Vec::new(), conditions: Vec::new(), fallback: false, marker: PhantomData }
 }
 
 /// Runs the shared preamble for every `update`/`update_many` execution path:
@@ -77,7 +79,7 @@ where
     // update's future.
     Either::Right(Box::pin(async move {
         let parents = if has_many_to_many {
-            load_update_matches::<M, M, C>(conditions, client).await.map_err(UpdateError::from_database)?
+            load_update_matches::<M, M, _>(conditions, client).await.map_err(UpdateError::from_database)?
         } else {
             Vec::new()
         };
@@ -117,7 +119,7 @@ where
     where
         S: DinocoProjection<M>,
     {
-        UpdateReturning { sets: self.sets, conditions: self.conditions, marker: PhantomData }
+        UpdateReturning { sets: self.sets, conditions: self.conditions, fallback: self.fallback, marker: PhantomData }
     }
 
     /// Updates the matching rows and returns a single column back instead of
@@ -129,7 +131,21 @@ where
     {
         let field = callback(M::Where::default()).field_name();
 
-        UpdatePluck { sets: self.sets, conditions: self.conditions, field, marker: PhantomData }
+        UpdatePluck {
+            sets: self.sets,
+            conditions: self.conditions,
+            field,
+            fallback: self.fallback,
+            marker: PhantomData,
+        }
+    }
+
+    /// Lets this write move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
     }
 
     // Not an `async fn`: the builder is taken apart first, so the future
@@ -139,10 +155,12 @@ where
         M: DinocoProjection<M> + DinocoRowModel + DinocoRelationValue,
         C: MutationExecutor,
     {
-        let Self { sets, conditions, .. } = self;
+        let Self { sets, conditions, fallback, .. } = self;
 
         async move {
-            let sets = prepare_scalar_update::<M, C>(&conditions, sets, &client).await?;
+            // One database runs every query of the write: its model's.
+            let client = client.routed(Route::of::<M>(fallback))?;
+            let sets = prepare_scalar_update::<M, _>(&conditions, sets, &client).await?;
 
             if !sets.is_empty() {
                 let query = UpdateQuery { table: M::TABLE_NAME, sets, conditions, returning: None };
@@ -170,17 +188,27 @@ where
         UpdateReturningTransform { inner: self, transform: callback }
     }
 
+    /// Lets this write move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
+    }
+
     pub fn execute<C>(self, client: C) -> impl Future<Output = anyhow::Result<Vec<S>>>
     where
         C: MutationExecutor,
     {
-        let Self { sets, conditions, .. } = self;
+        let Self { sets, conditions, fallback, .. } = self;
 
         async move {
-            let sets = prepare_scalar_update::<M, C>(&conditions, sets, &client).await?;
+            // One database runs every query of the write: its model's.
+            let client = client.routed(Route::of::<M>(fallback))?;
+            let sets = prepare_scalar_update::<M, _>(&conditions, sets, &client).await?;
 
             if sets.is_empty() {
-                return load_update_matches::<M, S, C>(&conditions, &client)
+                return load_update_matches::<M, S, _>(&conditions, &client)
                     .await
                     .map_err(|error| UpdateError::from_database(error).into());
             }
@@ -196,6 +224,7 @@ pub struct UpdatePluck<M, T> {
     sets: Vec<UpdateSet>,
     conditions: Vec<FindWhere>,
     field: &'static str,
+    fallback: bool,
     marker: PhantomData<fn() -> (M, T)>,
 }
 
@@ -204,15 +233,25 @@ where
     M: DinocoEntity + DinocoProjection<M> + DinocoRowModel + DinocoRelationValue,
     PluckValue<T>: DinocoRowModel,
 {
+    /// Lets this write move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
+    }
+
     pub fn execute<C>(self, client: C) -> impl Future<Output = anyhow::Result<Vec<T>>>
     where
         C: MutationExecutor,
     {
         let fields = single_field(self.field, <M as DinocoEntity>::FIELDS);
-        let Self { sets, conditions, .. } = self;
+        let Self { sets, conditions, fallback, .. } = self;
 
         async move {
-            let sets = prepare_scalar_update::<M, C>(&conditions, sets, &client).await?;
+            // One database runs every query of the write: its model's.
+            let client = client.routed(Route::of::<M>(fallback))?;
+            let sets = prepare_scalar_update::<M, _>(&conditions, sets, &client).await?;
 
             let rows = if sets.is_empty() {
                 let mut query = FindQuery::new(fields, M::TABLE_NAME, -1, -1);

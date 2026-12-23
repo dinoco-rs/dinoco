@@ -209,6 +209,9 @@ pub enum AtomicUpdateError {
 /// the default, [`Infallible`].
 #[derive(Debug)]
 pub enum TransactionError<E = Infallible> {
+    /// BEGIN failed. On a client with several databases, a database's
+    /// transaction begins at the closure's first query there; the closure
+    /// failed because of it, and every other database rolled back.
     Begin(DatabaseError),
     Create(CreateError),
     Update(UpdateError),
@@ -217,7 +220,37 @@ pub enum TransactionError<E = Infallible> {
     Operation(anyhow::Error),
     Custom(E),
     Commit(DatabaseError),
-    RollbackFailed { source: Box<TransactionError<E>>, rollback_error: DatabaseError },
+    /// A transaction across databases: a database failed to prepare its part
+    /// (phase one of the two-phase commit), so every database rolled back.
+    Prepare(DatabaseError),
+    /// A transaction across databases passed its commit point, then some
+    /// databases failed to commit their part while the others committed.
+    /// Each database in `pending` names how to finish it.
+    PartialCommit {
+        /// The databases whose part committed.
+        committed: Vec<String>,
+        pending: Vec<PendingCommit>,
+        /// The first commit that failed.
+        source: DatabaseError,
+    },
+    RollbackFailed {
+        source: Box<TransactionError<E>>,
+        rollback_error: DatabaseError,
+    },
+}
+
+/// A database whose part of a transaction across databases didn't commit:
+/// see [`TransactionError::PartialCommit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCommit {
+    pub database: String,
+    /// The id the database keeps the prepared part under (PostgreSQL,
+    /// MySQL), until it is finished by hand: `COMMIT PREPARED 'id'` or
+    /// `ROLLBACK PREPARED 'id'` on PostgreSQL (listed in
+    /// `pg_prepared_xacts`), `XA COMMIT 'id'` or `XA ROLLBACK 'id'` on MySQL
+    /// (listed by `XA RECOVER`). `None` for a database that can't prepare
+    /// (SQLite), whose part rolled back.
+    pub prepared_id: Option<String>,
 }
 
 // Written by hand: `thiserror` would bound these impls on
@@ -234,6 +267,19 @@ impl<E: fmt::Display> fmt::Display for TransactionError<E> {
             Self::Operation(error) => write!(formatter, "transaction operation failed: {error}"),
             Self::Custom(error) => error.fmt(formatter),
             Self::Commit(error) => write!(formatter, "failed to commit transaction: {error}"),
+            Self::Prepare(error) => write!(formatter, "failed to prepare transaction, rolled back: {error}"),
+            Self::PartialCommit { committed, pending, source } => {
+                let names = |names: &mut dyn Iterator<Item = &str>| {
+                    names.map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ")
+                };
+                let pending = names(&mut pending.iter().map(|pending| pending.database.as_str()));
+                if committed.is_empty() {
+                    write!(formatter, "transaction prepared but not committed on {pending}: {source}")
+                } else {
+                    let committed = names(&mut committed.iter().map(String::as_str));
+                    write!(formatter, "transaction committed on {committed} but not on {pending}: {source}")
+                }
+            }
             Self::RollbackFailed { source, rollback_error } => {
                 write!(formatter, "rollback failed after `{source}`: {rollback_error}")
             }
@@ -244,7 +290,8 @@ impl<E: fmt::Display> fmt::Display for TransactionError<E> {
 impl<E: fmt::Debug + fmt::Display> std::error::Error for TransactionError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Begin(error) | Self::Commit(error) => Some(error),
+            Self::Begin(error) | Self::Commit(error) | Self::Prepare(error) => Some(error),
+            Self::PartialCommit { source, .. } => Some(source),
             Self::RollbackFailed { rollback_error, .. } => Some(rollback_error),
             Self::Create(error) => Some(error),
             Self::Update(error) => Some(error),
@@ -252,6 +299,29 @@ impl<E: fmt::Debug + fmt::Display> std::error::Error for TransactionError<E> {
             Self::AtomicUpdate(error) => Some(error),
             Self::Operation(error) => Some(error.as_ref()),
             Self::Custom(_) => None,
+        }
+    }
+}
+
+impl TransactionError {
+    /// The same failure, for a closure with custom errors of type `E`.
+    pub(crate) fn widen<E>(self) -> TransactionError<E> {
+        match self {
+            Self::Begin(error) => TransactionError::Begin(error),
+            Self::Create(error) => TransactionError::Create(error),
+            Self::Update(error) => TransactionError::Update(error),
+            Self::Delete(error) => TransactionError::Delete(error),
+            Self::AtomicUpdate(error) => TransactionError::AtomicUpdate(error),
+            Self::Operation(error) => TransactionError::Operation(error),
+            Self::Custom(never) => match never {},
+            Self::Commit(error) => TransactionError::Commit(error),
+            Self::Prepare(error) => TransactionError::Prepare(error),
+            Self::PartialCommit { committed, pending, source } => {
+                TransactionError::PartialCommit { committed, pending, source }
+            }
+            Self::RollbackFailed { source, rollback_error } => {
+                TransactionError::RollbackFailed { source: Box::new(source.widen()), rollback_error }
+            }
         }
     }
 }

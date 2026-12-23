@@ -1,59 +1,63 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
-use dinoco_compiler::{
-    Attribute, AttributeArgument, AttributeValue, ConfigEntry, ConfigValue, Model, ModelField, Schema,
-};
+use dinoco_compiler::{Attribute, AttributeArgument, AttributeValue, Model, ModelField, Schema};
 use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range};
 
 use crate::document::{BlockInfo, BlockKind, DocumentIndex, FieldInfo, scalar_types};
 
 pub const CODE_UNKNOWN_TYPE: &str = "dinoco.unknownType";
-pub const CODE_MISSING_CONFIG: &str = "dinoco.missingConfig";
-pub const CODE_MISSING_DATABASE_URL: &str = "dinoco.missingDatabaseUrl";
-pub const CODE_MISSING_SNOWFLAKE_NODE_ID: &str = "dinoco.missingSnowflakeNodeId";
+pub const CODE_MISSING_DATABASE: &str = "dinoco.missingDatabase";
 
-pub fn analyze(source: &str, index: &DocumentIndex) -> Vec<Diagnostic> {
-    analyze_document(source, index, true)
-}
-
-pub fn analyze_imported(source: &str, index: &DocumentIndex) -> Vec<Diagnostic> {
-    analyze_document(source, index, false)
-}
-
-fn analyze_document(source: &str, index: &DocumentIndex, require_config: bool) -> Vec<Diagnostic> {
-    let schema = match dinoco_compiler::parse(source) {
-        Ok(schema) => schema,
-        Err(error) => {
-            let mut diagnostics = Vec::new();
-            validate_ambiguous_relations(index, &mut diagnostics);
-            let start = compiler_position(source, error.line, error.column);
-            let end = Position::new(start.line, start.character.saturating_add(1));
-            diagnostics.push(diagnostic(
-                Range::new(start, end),
-                DiagnosticSeverity::ERROR,
-                "dinoco.syntax",
-                error.message,
-            ));
-            return diagnostics;
-        }
-    };
+/// `schema.dinoco`: its `database` and `workspace` blocks, validated by the
+/// compiler as the CLI reads them. `root`: the file's folder, to check that
+/// every `models_folder` exists.
+pub fn analyze_schema(source: &str, index: &DocumentIndex, root: Option<&Path>) -> Vec<Diagnostic> {
+    if let Err(error) = dinoco_compiler::parse(source) {
+        return vec![syntax_diagnostic(source, error)];
+    }
 
     let mut diagnostics = Vec::new();
-    validate_top_level(index, require_config, &mut diagnostics);
-    if require_config {
-        validate_config(&schema, index, &mut diagnostics);
+    validate_top_level(index, &mut diagnostics);
+    for block in &index.blocks {
+        let range = block.name.as_ref().map_or(block.range, |name| name.range);
+        match block.kind {
+            BlockKind::Model | BlockKind::Enum => diagnostics.push(diagnostic(
+                range,
+                DiagnosticSeverity::ERROR,
+                "dinoco.misplacedBlock",
+                format!(
+                    "{} `{}` belongs in a database's models_folder; schema.dinoco declares only databases and workspaces.",
+                    if block.kind == BlockKind::Model { "Model" } else { "Enum" },
+                    block.name.as_ref().map_or("", |name| name.name.as_str())
+                ),
+            )),
+            BlockKind::Config => diagnostics.push(diagnostic(
+                keyword_range(block),
+                DiagnosticSeverity::ERROR,
+                "dinoco.legacyConfig",
+                "`config { ... }` was removed in v3: declare each database in a `database Name { ... }` block.",
+            )),
+            BlockKind::Database | BlockKind::Workspace => {}
+        }
     }
-    validate_models(&schema, index, &mut diagnostics);
-    validate_relation_pairs(&schema, index, &mut diagnostics);
-
-    if require_config
-        && schema.imports().next().is_none()
-        && schema.config_imports().next().is_none()
-        && let Err(error) = dinoco_compiler::compile(source)
-        && !diagnostics.iter().any(|item| item.message == error.message)
-    {
+    if !index.blocks.iter().any(|block| matches!(block.kind, BlockKind::Database | BlockKind::Config)) {
         diagnostics.push(diagnostic(
-            compiler_semantic_range(index, &error.message),
+            Range::new(Position::new(0, 0), Position::new(0, 0)),
+            DiagnosticSeverity::ERROR,
+            CODE_MISSING_DATABASE,
+            "Declare at least one `database Name { ... }` block.",
+        ));
+    }
+
+    // The compiler checks the rest; it reports the first problem only, so it
+    // runs once the blocks above are in place.
+    if diagnostics.is_empty()
+        && let Err(error) = dinoco_compiler::Project::from_source(source, root.map(Path::to_path_buf))
+    {
+        let start = compiler_position(source, error.line, error.column);
+        diagnostics.push(diagnostic(
+            line_range(source, start),
             DiagnosticSeverity::ERROR,
             "dinoco.schema",
             error.message,
@@ -63,7 +67,74 @@ fn analyze_document(source: &str, index: &DocumentIndex, require_config: bool) -
     diagnostics
 }
 
-fn validate_top_level(index: &DocumentIndex, require_config: bool, diagnostics: &mut Vec<Diagnostic>) {
+/// A file of a models folder: its models and enums. Types declared in the
+/// other files of the folder reach it through the index's external
+/// declarations.
+pub fn analyze_models(source: &str, index: &DocumentIndex) -> Vec<Diagnostic> {
+    let schema = match dinoco_compiler::parse(source) {
+        Ok(schema) => schema,
+        Err(error) => {
+            let mut diagnostics = Vec::new();
+            validate_ambiguous_relations(index, &mut diagnostics);
+            diagnostics.push(syntax_diagnostic(source, error));
+            return diagnostics;
+        }
+    };
+
+    let mut diagnostics = Vec::new();
+    validate_top_level(index, &mut diagnostics);
+    for block in &index.blocks {
+        let message = match block.kind {
+            BlockKind::Database => "`database` blocks belong in schema.dinoco.",
+            BlockKind::Workspace => "The `workspace` block belongs in schema.dinoco.",
+            BlockKind::Config => {
+                "`config { ... }` was removed in v3: declare the database in schema.dinoco with `database Name { ... }`."
+            }
+            BlockKind::Model | BlockKind::Enum => continue,
+        };
+        diagnostics.push(diagnostic(keyword_range(block), DiagnosticSeverity::ERROR, "dinoco.misplacedBlock", message));
+    }
+    for import in schema.imports() {
+        let start = compiler_position(source, import.origin.line, import.origin.column);
+        diagnostics.push(diagnostic(
+            line_range(source, start),
+            DiagnosticSeverity::ERROR,
+            "dinoco.removedImport",
+            "Imports were removed in v3: every `.dinoco` file of a models_folder shares one scope, so delete the import.",
+        ));
+    }
+    validate_models(&schema, index, &mut diagnostics);
+    validate_relation_pairs(&schema, index, &mut diagnostics);
+
+    diagnostics
+}
+
+fn syntax_diagnostic(source: &str, error: dinoco_compiler::CompileError) -> Diagnostic {
+    let start = compiler_position(source, error.line, error.column);
+    let end = Position::new(start.line, start.character.saturating_add(1));
+    diagnostic(Range::new(start, end), DiagnosticSeverity::ERROR, "dinoco.syntax", error.message)
+}
+
+/// The keyword that opens `block`.
+fn keyword_range(block: &BlockInfo) -> Range {
+    let length = match block.kind {
+        BlockKind::Config => 6,
+        BlockKind::Database => 8,
+        BlockKind::Workspace => 9,
+        BlockKind::Model => 5,
+        BlockKind::Enum => 4,
+    };
+    Range::new(block.range.start, Position::new(block.range.start.line, block.range.start.character + length))
+}
+
+/// From `start` to the end of its line, trailing spaces left out.
+fn line_range(source: &str, start: Position) -> Range {
+    let line = source.lines().nth(start.line as usize).unwrap_or_default();
+    let end = line.trim_end().encode_utf16().count() as u32;
+    Range::new(start, Position::new(start.line, end.max(start.character + 1)))
+}
+
+fn validate_top_level(index: &DocumentIndex, diagnostics: &mut Vec<Diagnostic>) {
     let mut declarations: HashMap<&str, Range> = HashMap::new();
     for block in &index.blocks {
         let Some(name) = &block.name else {
@@ -74,280 +145,32 @@ fn validate_top_level(index: &DocumentIndex, require_config: bool, diagnostics: 
                 name.range,
                 DiagnosticSeverity::ERROR,
                 "dinoco.duplicateType",
-                format!("Type `{}` is declared more than once.", name.name),
+                format!("`{}` is declared more than once.", name.name),
             );
             diagnostics.push(item);
         }
     }
 
-    if require_config && index.blocks.iter().filter(|block| block.kind == BlockKind::Config).count() > 1 {
-        for block in index.blocks.iter().filter(|block| block.kind == BlockKind::Config).skip(1) {
-            diagnostics.push(diagnostic(
-                block.range,
-                DiagnosticSeverity::ERROR,
-                "dinoco.duplicateConfig",
-                "Only one `config` block is allowed.",
-            ));
-        }
-    }
-}
-
-fn validate_config(schema: &Schema, index: &DocumentIndex, diagnostics: &mut Vec<Diagnostic>) {
-    let snowflake_range = first_snowflake_range(schema, index);
-    let Some(config) = schema.config() else {
+    for block in index.blocks.iter().filter(|block| block.kind == BlockKind::Workspace).skip(1) {
         diagnostics.push(diagnostic(
-            Range::new(Position::new(0, 0), Position::new(0, 0)),
+            keyword_range(block),
             DiagnosticSeverity::ERROR,
-            CODE_MISSING_CONFIG,
-            "A `config` block is required to connect Dinoco to a database.",
-        ));
-        if let Some(range) = snowflake_range {
-            diagnostics.push(diagnostic(
-                range,
-                DiagnosticSeverity::ERROR,
-                CODE_MISSING_SNOWFLAKE_NODE_ID,
-                "snowflake() requires config.snowflake_node_id = env(\"...\")",
-            ));
-        }
-        return;
-    };
-
-    let config_index = index.config();
-    let database_entries =
-        config.entries.iter().filter(|entry| !matches!(entry.key.as_str(), "imports")).collect::<Vec<_>>();
-    if !database_entries.is_empty() && !config.workspaces.is_empty() {
-        for entry in database_entries {
-            diagnostics.push(diagnostic(
-                config_entry_range(config_index, &entry.key),
-                DiagnosticSeverity::ERROR,
-                "dinoco.ambiguousConfig",
-                format!(
-                    "Top-level config key `{}` cannot be combined with `workspace`; move it into each workspace.",
-                    entry.key
-                ),
-            ));
-        }
-    }
-    if config.workspaces.is_empty() {
-        validate_config_entries(&config.entries, "config", config_index, snowflake_range, diagnostics);
-    } else {
-        for workspace in &config.workspaces {
-            validate_config_entries(
-                &workspace.entries,
-                &format!("workspace `{}`", workspace.name),
-                config_index,
-                snowflake_range,
-                diagnostics,
-            );
-        }
-    }
-}
-
-fn validate_config_entries(
-    entries: &[ConfigEntry],
-    scope: &str,
-    config_index: Option<&BlockInfo>,
-    snowflake_range: Option<Range>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    let known = [
-        "database",
-        "connection",
-        "database_url",
-        "read_replicas",
-        "replication_url",
-        "snowflake_node_id",
-        "with_logger",
-        "min_connection",
-        "max_connection",
-        "imports",
-    ];
-    let mut seen = HashSet::new();
-    for entry in entries {
-        let range = config_entry_range(config_index, &entry.key);
-        if !seen.insert(entry.key.as_str()) {
-            diagnostics.push(diagnostic(
-                range,
-                DiagnosticSeverity::ERROR,
-                "dinoco.duplicateConfigKey",
-                format!("Config key `{}` is declared more than once.", entry.key),
-            ));
-        }
-        if !known.contains(&entry.key.as_str()) {
-            diagnostics.push(diagnostic(
-                range,
-                DiagnosticSeverity::WARNING,
-                "dinoco.unknownConfigKey",
-                format!("Unknown config key `{}`.", entry.key),
-            ));
-        }
-        match (entry.key.as_str(), &entry.value) {
-            ("database_url", ConfigValue::Env(name)) if !name.trim().is_empty() => {}
-            ("database_url", _) => diagnostics.push(diagnostic(
-                range,
-                DiagnosticSeverity::ERROR,
-                "dinoco.invalidDatabaseUrl",
-                "`database_url` must use a non-empty env(\"...\") value.",
-            )),
-            ("read_replicas", ConfigValue::Array(values))
-                if values.iter().all(|value| matches!(value, ConfigValue::Env(name) if !name.trim().is_empty())) => {}
-            ("read_replicas", _) => diagnostics.push(diagnostic(
-                range,
-                DiagnosticSeverity::ERROR,
-                "dinoco.invalidReadReplicas",
-                "`read_replicas` must be an array containing only non-empty env(\"...\") values.",
-            )),
-            ("imports", ConfigValue::Array(values))
-                if values.iter().all(|value| matches!(value, ConfigValue::String(path) if !path.trim().is_empty())) => {
-            }
-            ("imports", _) => diagnostics.push(diagnostic(
-                range,
-                DiagnosticSeverity::ERROR,
-                "dinoco.invalidImports",
-                "`imports` must be an array containing only non-empty schema file paths.",
-            )),
-            ("replication_url", ConfigValue::Env(name)) if !name.trim().is_empty() => {}
-            ("replication_url", _) => diagnostics.push(diagnostic(
-                range,
-                DiagnosticSeverity::ERROR,
-                "dinoco.invalidReplicationUrl",
-                "`replication_url` must use a non-empty env(\"...\") value.",
-            )),
-            ("snowflake_node_id", ConfigValue::Env(name)) if !name.trim().is_empty() => {}
-            ("snowflake_node_id", _) => diagnostics.push(diagnostic(
-                range,
-                DiagnosticSeverity::ERROR,
-                "dinoco.invalidSnowflakeNodeId",
-                "`snowflake_node_id` must use a non-empty env(\"...\") value.",
-            )),
-            ("with_logger", ConfigValue::Boolean(_)) => {}
-            ("with_logger", _) => diagnostics.push(diagnostic(
-                range,
-                DiagnosticSeverity::ERROR,
-                "dinoco.invalidLogger",
-                "`with_logger` must be `true` or `false`.",
-            )),
-            ("min_connection" | "max_connection", ConfigValue::Integer(value)) if *value > 0 => {}
-            ("min_connection" | "max_connection", _) => diagnostics.push(diagnostic(
-                range,
-                DiagnosticSeverity::ERROR,
-                "dinoco.invalidPoolSize",
-                format!("`{}` must be a positive integer.", entry.key),
-            )),
-            _ => {}
-        }
-    }
-
-    let database = entries.iter().find(|entry| entry.key == "database");
-    let database_name = match database.map(|entry| &entry.value) {
-        Some(ConfigValue::String(value) | ConfigValue::Ident(value))
-            if matches!(value.as_str(), "postgresql" | "postgres" | "mysql" | "sqlite") =>
-        {
-            Some(value.as_str())
-        }
-        Some(_) => {
-            diagnostics.push(diagnostic(
-                config_entry_range(config_index, "database"),
-                DiagnosticSeverity::ERROR,
-                "dinoco.invalidDatabase",
-                "Database must be `postgresql`, `mysql`, or `sqlite`.",
-            ));
-            None
-        }
-        None => {
-            diagnostics.push(diagnostic(
-                config_index.map_or(default_range(), |block| block.body_range),
-                DiagnosticSeverity::ERROR,
-                "dinoco.missingDatabase",
-                format!("Config key `database` is required in {scope}."),
-            ));
-            None
-        }
-    };
-
-    let connection = entries.iter().find(|entry| entry.key == "connection");
-    let connection_name = match connection.map(|entry| &entry.value) {
-        None => Some("direct"),
-        Some(ConfigValue::String(value) | ConfigValue::Ident(value))
-            if matches!(value.as_str(), "direct" | "pgbouncer") =>
-        {
-            Some(value.as_str())
-        }
-        Some(_) => {
-            diagnostics.push(diagnostic(
-                config_entry_range(config_index, "connection"),
-                DiagnosticSeverity::ERROR,
-                "dinoco.invalidConnection",
-                "Connection must be `direct` or `pgbouncer`.",
-            ));
-            None
-        }
-    };
-
-    let configures_pool = entries.iter().any(|entry| matches!(entry.key.as_str(), "min_connection" | "max_connection"));
-    if configures_pool
-        && !(database_name.is_some_and(|database| matches!(database, "postgresql" | "postgres"))
-            && connection_name == Some("direct"))
-    {
-        for key in ["min_connection", "max_connection"] {
-            if entries.iter().any(|entry| entry.key == key) {
-                diagnostics.push(diagnostic(
-                    config_entry_range(config_index, key),
-                    DiagnosticSeverity::ERROR,
-                    "dinoco.unsupportedPoolSize",
-                    "Pool limits are supported only for PostgreSQL with `connection = \"direct\"`.",
-                ));
-            }
-        }
-    }
-
-    let min_connection = config_integer(entries, "min_connection").unwrap_or(2);
-    let max_connection = config_integer(entries, "max_connection").unwrap_or(10);
-    if min_connection > max_connection {
-        diagnostics.push(diagnostic(
-            config_entry_range(config_index, "min_connection"),
-            DiagnosticSeverity::ERROR,
-            "dinoco.invalidPoolRange",
-            format!("`min_connection` ({min_connection}) cannot be greater than `max_connection` ({max_connection})."),
+            "dinoco.duplicateWorkspace",
+            "Only one `workspace` block is allowed; declare every workspace inside it.",
         ));
     }
-
-    if !entries.iter().any(|entry| entry.key == "database_url") {
-        diagnostics.push(diagnostic(
-            config_index.map_or(default_range(), |block| block.body_range),
-            DiagnosticSeverity::ERROR,
-            CODE_MISSING_DATABASE_URL,
-            format!("Config key `database_url = env(\"DATABASE_URL\")` is required in {scope}."),
-        ));
-    }
-
-    if let Some(range) = snowflake_range
-        && !entries.iter().any(|entry| {
-            entry.key == "snowflake_node_id"
-                && matches!(&entry.value, ConfigValue::Env(name) if !name.trim().is_empty())
-        })
-    {
-        diagnostics.push(diagnostic(
-            range,
-            DiagnosticSeverity::ERROR,
-            CODE_MISSING_SNOWFLAKE_NODE_ID,
-            format!("snowflake() requires `snowflake_node_id = env(\"...\")` in {scope}."),
-        ));
-    }
-}
-
-fn config_integer(entries: &[ConfigEntry], key: &str) -> Option<i64> {
-    entries.iter().find(|entry| entry.key == key).and_then(|entry| match &entry.value {
-        ConfigValue::Integer(value) if *value > 0 => Some(*value),
-        _ => None,
-    })
 }
 
 fn validate_models(schema: &Schema, index: &DocumentIndex, diagnostics: &mut Vec<Diagnostic>) {
     let models = schema.models().map(|model| model.name.as_str()).collect::<HashSet<_>>();
     let enums = schema.enums().map(|item| item.name.as_str()).collect::<HashSet<_>>();
-    let imports = schema.imports().flat_map(|import| import.symbols.iter().map(String::as_str)).collect::<HashSet<_>>();
-    let has_config_imports = schema.config_imports().next().is_some();
+    // Models and enums of the other files of the models folder.
+    let external = index
+        .declarations()
+        .filter(|block| matches!(block.kind, BlockKind::Model | BlockKind::Enum))
+        .filter_map(|block| block.name.as_ref().map(|name| name.name.as_str()))
+        .filter(|name| !models.contains(name) && !enums.contains(name))
+        .collect::<HashSet<_>>();
 
     for item in schema.enums() {
         let Some(enum_index) = index.enum_(&item.name) else {
@@ -417,8 +240,7 @@ fn validate_models(schema: &Schema, index: &DocumentIndex, diagnostics: &mut Vec
             let known = scalar_types().contains(&field.ty.name.as_str())
                 || models.contains(field.ty.name.as_str())
                 || enums.contains(field.ty.name.as_str())
-                || imports.contains(field.ty.name.as_str())
-                || has_config_imports;
+                || external.contains(field.ty.name.as_str());
             if !known {
                 diagnostics.push(diagnostic(
                     field_index.ty.range,
@@ -450,7 +272,7 @@ fn validate_models(schema: &Schema, index: &DocumentIndex, diagnostics: &mut Vec
                 ));
             }
             if let Some(relation) = relations.first() {
-                validate_relation(schema, model, field, relation, field_index, diagnostics);
+                validate_relation(schema, &external, model, field, relation, field_index, diagnostics);
             }
         }
     }
@@ -1040,8 +862,11 @@ fn indexed_field<'a>(index: &'a DocumentIndex, model: &Model, field: &ModelField
     index.model(&model.name)?.field(&field.name)
 }
 
+/// `external`: the types of the other files of the models folder, whose
+/// relations the project check validates when the file is saved.
 fn validate_relation(
     schema: &Schema,
+    external: &HashSet<&str>,
     model: &Model,
     field: &ModelField,
     relation: &Attribute,
@@ -1049,9 +874,7 @@ fn validate_relation(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let Some(target) = schema.models().find(|candidate| candidate.name == field.ty.name) else {
-        if schema.imports().any(|import| import.symbols.iter().any(|symbol| symbol == &field.ty.name))
-            || schema.config_imports().next().is_some()
-        {
+        if external.contains(field.ty.name.as_str()) {
             return;
         }
         diagnostics.push(diagnostic(
@@ -1246,54 +1069,6 @@ fn attribute_ident<'a>(attribute: &'a Attribute, name: &str) -> Option<&'a str> 
         Some(AttributeValue::Ident(value) | AttributeValue::String(value)) => Some(value),
         _ => None,
     }
-}
-
-fn first_snowflake_range(schema: &Schema, index: &DocumentIndex) -> Option<Range> {
-    for model in schema.models() {
-        for field in &model.fields {
-            let uses_snowflake = field
-                .attributes
-                .iter()
-                .filter(|attribute| attribute.name == "default")
-                .flat_map(|attribute| &attribute.arguments)
-                .any(|argument| {
-                    matches!(
-                        argument,
-                        AttributeArgument::Value(AttributeValue::Call { name, .. })
-                            | AttributeArgument::Named {
-                                value: AttributeValue::Call { name, .. },
-                                ..
-                            } if name == "snowflake"
-                    )
-                });
-            if uses_snowflake {
-                let field = indexed_field(index, model, field)?;
-                return Some(field.attribute("default").map_or(field.range, |attribute| attribute.range));
-            }
-        }
-    }
-    None
-}
-
-fn compiler_semantic_range(index: &DocumentIndex, message: &str) -> Range {
-    for model in index.blocks.iter().filter(|block| block.kind == BlockKind::Model) {
-        let Some(model_name) = model.name.as_ref().map(|name| name.name.as_str()) else {
-            continue;
-        };
-        for field in &model.fields {
-            if message.contains(&format!("`{model_name}.{}`", field.name.name)) {
-                return field.range;
-            }
-        }
-    }
-
-    default_range()
-}
-
-fn config_entry_range(index: Option<&BlockInfo>, key: &str) -> Range {
-    index
-        .and_then(|block| block.entries.iter().find(|entry| entry.name == key))
-        .map_or_else(default_range, |entry| entry.range)
 }
 
 fn relation_argument_value_range(field: &FieldInfo, argument: &str, value: &str) -> Range {

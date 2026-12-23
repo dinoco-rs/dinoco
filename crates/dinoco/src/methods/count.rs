@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 
 use dinoco_engine::{DinocoEntity, FindWhere, WhereComplex};
 
-use crate::{CountLoader, FilterTarget, IntoCountLoader, ReadExecutor, execute_count};
+use crate::{CountLoader, FilterTarget, IntoCountLoader, ReadExecutor, Route, execute_count};
 
 pub struct Count<M>
 where
@@ -11,6 +11,7 @@ where
 {
     conditions: Vec<FindWhere>,
     complex_where: bool,
+    fallback: bool,
     counts: Vec<Box<dyn CountLoader<M::Count>>>,
     marker: PhantomData<M>,
 }
@@ -28,7 +29,7 @@ where
 {
     /// A count that starts from `conditions`, as if each came from a `where_`.
     pub(crate) fn with_conditions(conditions: Vec<FindWhere>) -> Self {
-        Count { conditions, complex_where: false, counts: Vec::new(), marker: PhantomData }
+        Count { conditions, complex_where: false, fallback: false, counts: Vec::new(), marker: PhantomData }
     }
 
     pub(crate) fn into_parts(self) -> (Vec<FindWhere>, Vec<Box<dyn CountLoader<M::Count>>>) {
@@ -89,12 +90,21 @@ where
         self
     }
 
+    /// Lets this count move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+
+        self
+    }
+
     pub fn execute<C>(self, client: C) -> impl Future<Output = anyhow::Result<M::Count>>
     where
         C: ReadExecutor,
         M::Count: crate::DinocoCountModel<M>,
     {
-        execute_count::<M>(self.conditions, self.counts, client)
+        execute_count::<M>(self.conditions, self.counts, client, Route::of::<M>(self.fallback))
     }
 }
 

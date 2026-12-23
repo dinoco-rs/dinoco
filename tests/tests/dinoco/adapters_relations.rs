@@ -1,5 +1,6 @@
+use dinoco::DinocoClient;
 use dinoco::{DinocoEnum, Entity, count, delete, find_and_update, find_first, find_many, insert_into, insert_many};
-use dinoco_engine::{Backend, DinocoAdapter, DinocoClient, MigrationColumnType, SqliteAdapter};
+use dinoco_engine::{Backend, DinocoAdapter, MigrationColumnType, SqliteAdapter};
 use dinoco_tests::{column, create_table, nullable, primary};
 
 #[derive(Debug, Entity)]
@@ -210,7 +211,7 @@ struct VenuePass {
 #[tokio::test]
 async fn insert_resolves_vec_relations_without_with_relation() -> anyhow::Result<()> {
     let (client, path) = client("adapters-relations").await?;
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("sqlite test") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("sqlite test") };
     create_table(
         adapter,
         "relation_user",
@@ -243,7 +244,7 @@ async fn insert_resolves_vec_relations_without_with_relation() -> anyhow::Result
 #[tokio::test]
 async fn implicit_many_to_many_uses_virtual_keys_for_insert_update_and_includes() -> anyhow::Result<()> {
     let (client, path) = client("many-to-many-relations").await?;
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("sqlite test") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("sqlite test") };
     create_table(
         adapter,
         "relation_business",
@@ -413,7 +414,7 @@ async fn implicit_many_to_many_uses_virtual_keys_for_insert_update_and_includes(
 #[tokio::test]
 async fn named_relation_loads_filtered_nested_includes_from_the_correct_foreign_key() -> anyhow::Result<()> {
     let (client, path) = client("named-relation-nested-includes").await?;
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("sqlite test") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("sqlite test") };
     create_table(adapter, "named_relation_patron", vec![primary(column("id", MigrationColumnType::String))]).await?;
     create_table(
         adapter,
@@ -551,7 +552,7 @@ async fn named_relation_loads_filtered_nested_includes_from_the_correct_foreign_
 #[tokio::test]
 async fn many_to_many_virtual_keys_filter_finds_by_the_opposite_side() -> anyhow::Result<()> {
     let (client, path) = client("many-to-many-virtual-filters").await?;
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("sqlite test") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("sqlite test") };
 
     create_table(
         adapter,

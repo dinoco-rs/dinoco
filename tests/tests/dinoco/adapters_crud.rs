@@ -1,5 +1,6 @@
+use dinoco::DinocoClient;
 use dinoco::{Entity, find_first, find_many, insert_many};
-use dinoco_engine::{Backend, DinocoAdapter, DinocoClient, MigrationColumnType, MigrationDefault, SqliteAdapter};
+use dinoco_engine::{Backend, DinocoAdapter, MigrationColumnType, MigrationDefault, SqliteAdapter};
 use dinoco_tests::{column, create_table, default, primary};
 
 #[derive(Debug, Entity)]
@@ -16,7 +17,7 @@ pub struct Account {
 #[tokio::test]
 async fn sqlite_adapter_runs_crud_methods_with_new_api() -> anyhow::Result<()> {
     let (client, path) = client("adapters-crud").await?;
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("sqlite test") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("sqlite test") };
     create_table(
         adapter,
         "crud_account",

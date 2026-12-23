@@ -3,12 +3,13 @@ use std::marker::PhantomData;
 
 use dinoco_engine::{DinocoEntity, ExistsQuery, FindWhere, WhereComplex};
 
-use crate::ReadExecutor;
+use crate::{ReadExecutor, Route};
 
 pub struct Exists<M> {
     conditions: Vec<FindWhere>,
     complex_where: bool,
     read_primary: bool,
+    fallback: bool,
     marker: PhantomData<M>,
 }
 
@@ -43,15 +44,24 @@ where
         self
     }
 
+    /// Lets this query move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+
+        self
+    }
+
     pub fn execute<C>(self, client: C) -> impl Future<Output = anyhow::Result<bool>>
     where
         C: ReadExecutor,
     {
         let query = ExistsQuery { table: M::TABLE_NAME, conditions: self.conditions };
-        let read_primary = self.read_primary;
+        let (read_primary, fallback) = (self.read_primary, self.fallback);
 
         async move {
-            let exists = client.read_source(read_primary)?.exists(query);
+            let exists = client.read_source(Route::of::<M>(fallback), read_primary)?.exists(query);
             exists.await
         }
     }
@@ -61,5 +71,5 @@ pub fn exists<M>() -> Exists<M>
 where
     M: DinocoEntity,
 {
-    Exists { conditions: Vec::new(), complex_where: false, read_primary: false, marker: PhantomData }
+    Exists { conditions: Vec::new(), complex_where: false, read_primary: false, fallback: false, marker: PhantomData }
 }

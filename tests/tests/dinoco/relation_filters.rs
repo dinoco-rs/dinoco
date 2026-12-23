@@ -10,13 +10,14 @@
 
 use std::future::Future;
 
+use dinoco::DinocoClient;
 use dinoco::{
     DinocoEnum, Entity, FindWhere, ListRelation, RelationField, WhereComplex, count, delete, delete_many, exists,
     find_and_update, find_first, find_many, insert_many, transaction, update, update_many,
 };
 use dinoco_engine::{
-    Backend, CreateEnumMigration, DinocoAdapter, DinocoClient, DinocoSqlCompiler, DinocoValue, DropEnumMigration,
-    InsertQuery, MigrationColumnType, MySqlAdapter, PostgresAdapter, SqliteAdapter,
+    Backend, CreateEnumMigration, DinocoAdapter, DinocoSqlCompiler, DinocoValue, DropEnumMigration, InsertQuery,
+    MigrationColumnType, MySqlAdapter, PostgresAdapter, SqliteAdapter,
 };
 use dinoco_tests::{column, create_table, drop_table, nullable, primary};
 
@@ -1802,8 +1803,8 @@ async fn seed(client: &DinocoClient) -> anyhow::Result<()> {
     let link = |tag_id: &str, transaction_id: &str| {
         vec![DinocoValue::String(tag_id.to_string()), DinocoValue::String(transaction_id.to_string())]
     };
-    client
-        .backend
+    client.databases()[0]
+        .backend()
         .insert(InsertQuery {
             table: "_rf_tag_to_rf_transaction",
             fields: vec!["tag_id", "transaction_id"],

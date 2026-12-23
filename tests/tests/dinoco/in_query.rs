@@ -4,7 +4,7 @@
 //! side, windows (`order_by` + `take`/`skip`), `NULL` in a `NOT IN`, empty
 //! subqueries, nesting, relation filters both ways, `where_complex`, every
 //! builder that takes a `where_` (writes on the same table included, which
-//! MySQL only accepts through a derived table), cursors, transactions and the
+//! MySQL only accepts through a derived table), transactions and the
 //! SQL each database gets.
 //!
 //! Every scenario runs on SQLite, PostgreSQL and MySQL (the same local servers
@@ -12,13 +12,13 @@
 
 use std::future::Future;
 
+use dinoco::DinocoClient;
 use dinoco::{
     DinocoValue, Entity, FindQuery, FindWhere, SubQuery, count, delete_many, exists, find_first, find_many,
     insert_many, transaction, update_many,
 };
 use dinoco_engine::{
-    Backend, DinocoAdapter, DinocoClient, DinocoSqlCompiler, MigrationColumnType, MySqlAdapter, PostgresAdapter,
-    SqliteAdapter,
+    Backend, DinocoAdapter, DinocoSqlCompiler, MigrationColumnType, MySqlAdapter, PostgresAdapter, SqliteAdapter,
 };
 use dinoco_tests::{column, create_table, drop_table, nullable, primary};
 
@@ -60,7 +60,6 @@ on_every_backend!(
     where_complex_and_reads,
     writes_on_the_same_table,
     empty_subqueries,
-    cursors,
     transactions,
 );
 
@@ -283,19 +282,6 @@ async fn empty_subqueries(client: DinocoClient) -> anyhow::Result<()> {
     assert!(orders(&client, |x| x.customer_id.in_query(nobody())).await?.is_empty());
     // `NOT IN` an empty list is true for every row, even a `NULL` column.
     assert_eq!(orders(&client, |x| x.customer_id.not_in_query(nobody())).await?, ["o1", "o2", "o3", "o4", "o5"]);
-    Ok(())
-}
-
-async fn cursors(client: DinocoClient) -> anyhow::Result<()> {
-    // The cursor of the subquery picks its rows.
-    let later = find_many::<Order>().order_by(|o| o.id.asc()).after(("o3",)).pluck(|o| o.customer_id);
-    assert_eq!(customers(&client, |x| x.id.in_query(later)).await?, ["c3"]);
-    let earlier = find_many::<Order>().order_by(|o| o.id.asc()).before(("o3",)).take(1).pluck(|o| o.customer_id);
-    assert_eq!(customers(&client, |x| x.id.in_query(earlier)).await?, ["c1"]);
-
-    // A cursor without `order_by` can't be applied: the subquery selects nothing.
-    let invalid = find_many::<Order>().after(("o3",)).pluck(|o| o.customer_id);
-    assert!(customers(&client, |x| x.id.in_query(invalid)).await?.is_empty());
     Ok(())
 }
 

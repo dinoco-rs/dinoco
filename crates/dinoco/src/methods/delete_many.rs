@@ -4,20 +4,23 @@ use std::marker::PhantomData;
 use dinoco_engine::{DeleteQuery, DinocoEntity, DinocoProjection, DinocoRowModel, FindWhere, PluckValue};
 use futures_util::TryFutureExt;
 
-use crate::{DeleteError, Field, MutationExecutor, single_field};
+use crate::{DeleteError, Field, MutationExecutor, Route, single_field};
 pub struct DeleteMany<M> {
     conditions: Vec<FindWhere>,
+    fallback: bool,
     marker: PhantomData<M>,
 }
 
 pub struct DeleteManyReturning<M, S> {
     conditions: Vec<FindWhere>,
+    fallback: bool,
     marker: PhantomData<fn() -> (M, S)>,
 }
 
 pub struct DeleteManyPluck<M, T> {
     conditions: Vec<FindWhere>,
     field: &'static str,
+    fallback: bool,
     marker: PhantomData<fn() -> (M, T)>,
 }
 
@@ -25,7 +28,7 @@ pub fn delete_many<M>() -> DeleteMany<M>
 where
     M: DinocoEntity,
 {
-    DeleteMany { conditions: Vec::new(), marker: PhantomData }
+    DeleteMany { conditions: Vec::new(), fallback: false, marker: PhantomData }
 }
 
 impl<M> DeleteMany<M>
@@ -45,7 +48,7 @@ where
     where
         S: DinocoProjection<M>,
     {
-        DeleteManyReturning { conditions: self.conditions, marker: PhantomData }
+        DeleteManyReturning { conditions: self.conditions, fallback: self.fallback, marker: PhantomData }
     }
 
     /// Deletes the matching rows and returns a single column back instead of
@@ -57,13 +60,22 @@ where
     {
         let field = callback(M::Where::default()).field_name();
 
-        DeleteManyPluck { conditions: self.conditions, field, marker: PhantomData }
+        DeleteManyPluck { conditions: self.conditions, field, fallback: self.fallback, marker: PhantomData }
+    }
+
+    /// Lets this write move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
     }
 
     pub async fn execute<C>(self, client: C) -> anyhow::Result<()>
     where
         C: MutationExecutor,
     {
+        let client = client.routed(Route::of::<M>(self.fallback))?;
         let query = DeleteQuery { table: M::TABLE_NAME, conditions: self.conditions, returning: None };
 
         client.delete(query).await.map_err(DeleteError::from_database)?;
@@ -88,10 +100,19 @@ where
         DeleteManyReturningTransform { inner: self, transform: callback }
     }
 
+    /// Lets this write move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
+    }
+
     pub async fn execute<C>(self, client: C) -> anyhow::Result<Vec<S>>
     where
         C: MutationExecutor,
     {
+        let client = client.routed(Route::of::<M>(self.fallback))?;
         let query = DeleteQuery { table: M::TABLE_NAME, conditions: self.conditions, returning: Some(S::FIELDS) };
 
         client.delete_returning::<S>(query).await.map_err(|error| DeleteError::from_database(error).into())
@@ -103,10 +124,19 @@ where
     M: DinocoEntity,
     PluckValue<T>: DinocoRowModel,
 {
+    /// Lets this write move to the database's fallback when the database
+    /// can't be reached, as `client.enable_fallback_automatic()` does for
+    /// every query.
+    pub fn with_fallback(mut self) -> Self {
+        self.fallback = true;
+        self
+    }
+
     pub async fn execute<C>(self, client: C) -> anyhow::Result<Vec<T>>
     where
         C: MutationExecutor,
     {
+        let client = client.routed(Route::of::<M>(self.fallback))?;
         let fields = single_field(self.field, <M as DinocoEntity>::FIELDS);
         let query = DeleteQuery { table: M::TABLE_NAME, conditions: self.conditions, returning: Some(fields) };
 

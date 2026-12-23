@@ -4,7 +4,7 @@ use std::pin::Pin;
 
 use dinoco_engine::{CountQuery, DinocoEntity, FindWhere, ManyToManyRelationCountQuery, RelationCountQuery};
 
-use crate::{ReadExecutor, ReadSource};
+use crate::{ReadExecutor, ReadSource, Route};
 
 pub trait DinocoCountModel<M>: Default {
     fn dinoco_set_total(&mut self, total: i64);
@@ -160,6 +160,7 @@ pub fn execute_count<M>(
     mut conditions: Vec<FindWhere>,
     loaders: Vec<Box<dyn CountLoader<M::Count>>>,
     client: impl ReadExecutor,
+    route: Route,
 ) -> impl Future<Output = anyhow::Result<M::Count>>
 where
     M: DinocoEntity,
@@ -171,12 +172,12 @@ where
     let query = CountQuery { table: M::TABLE_NAME, conditions: query_conditions };
 
     async move {
-        let total = client.read_source(false)?.count(query);
+        let total = client.read_source(route, false)?.count(query);
         let mut count = M::Count::default();
         count.dinoco_set_total(total.await?);
 
         if !loaders.is_empty() {
-            let source = client.read_source(false)?;
+            let source = client.read_source(route, false)?;
             for loader in loaders {
                 loader.load_count(M::TABLE_NAME, "id", &conditions, &source, &mut count).await?;
             }

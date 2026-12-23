@@ -16,7 +16,9 @@ use crate::ui::{self, Change};
 #[derive(Debug, Clone, Default)]
 pub struct GenerateOptions {
     pub workspace: Option<String>,
-    /// Workspace whose saved schema is applied instead of dinoco/schema.dinoco.
+    /// The only database of the workspace to migrate; every one when `None`.
+    pub database: Option<String>,
+    /// Database whose saved models are applied instead of the models folder.
     pub schema_from: Option<String>,
     pub yes: bool,
     pub allow_destructive: bool,

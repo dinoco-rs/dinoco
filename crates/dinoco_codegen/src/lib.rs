@@ -1,13 +1,17 @@
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 
 use dinoco_compiler::{AttributeValue, ConfigValue, Model, ModelField, Schema};
 
 pub mod transform;
+mod workspace;
 
 pub use quote::quote;
-pub use transform::{DinocoTransformer, NoTransform, apply_transformer, transform_enums, transform_models};
+pub use transform::{DinocoTransformer, NoTransform, Transformer, apply_transformer};
+pub use workspace::{
+    DatabaseModels, TransformModule, Transformers, compile_workspace, generate_workspace, render_dinoco_mod,
+    render_workspace, transform_modules,
+};
 
 use transform as tf;
 
@@ -17,43 +21,13 @@ pub mod prelude {
     pub use crate::transform::*;
 }
 
-/// The project file that customizes generated code, relative to the project root.
-pub const TRANSFORM_PATH: &str = "dinoco/transform.rs";
-
 /// The two layouts of the project's seeds, relative to the project root: one
 /// file, or a directory whose `mod.rs` runs the others.
 pub const SEED_PATHS: [&str; 2] = ["dinoco/seed.rs", "dinoco/seed/mod.rs"];
 
-/// The test of the generated `dinoco/mod.rs` that `dinoco seed` runs.
-pub const SEED_TEST: &str = "__dinoco_seed";
-
-/// The project's own modules that `dinoco/mod.rs` declares next to the models.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ProjectModules {
-    /// `dinoco/transform.rs` exists.
-    pub transform: bool,
-    /// `dinoco/seed.rs` or `dinoco/seed/mod.rs` exists.
-    pub seed: bool,
-}
-
-impl ProjectModules {
-    /// The modules present in the current directory's `dinoco/`.
-    pub fn detect() -> Self {
-        Self { transform: Path::new(TRANSFORM_PATH).is_file(), seed: seed_path().is_some() }
-    }
-}
-
 /// The seed file present in the current directory, if any.
 pub fn seed_path() -> Option<&'static str> {
     SEED_PATHS.into_iter().find(|path| Path::new(path).is_file())
-}
-
-pub fn generate_models(schema: &Schema) -> anyhow::Result<()> {
-    generate_models_for_workspace(schema, None)
-}
-
-pub fn generate_models_for_workspace(schema: &Schema, workspace: Option<&str>) -> anyhow::Result<()> {
-    generate_models_with(schema, workspace, &NoTransform)
 }
 
 /// Builds the structured view of the generated code, before any transformer
@@ -62,62 +36,8 @@ pub fn build_schema(schema: &Schema) -> tf::Schema {
     tf::Schema {
         enums: schema.enums().map(build_enum).collect(),
         models: schema.models().map(|model| build_model(model, schema)).collect(),
-        imports: Vec::new(),
+        imports: tf::Imports::default(),
     }
-}
-
-pub fn generate_models_with(
-    schema: &Schema,
-    workspace: Option<&str>,
-    transformer: &dyn DinocoTransformer,
-) -> anyhow::Result<()> {
-    let marker = Path::new("dinoco/.models-workspace");
-    let generated_workspace = fs::read_to_string(marker).ok();
-    let requested_workspace = workspace.unwrap_or("");
-    let workspace_changed = generated_workspace
-        .as_deref()
-        .map(|generated| generated.trim() != requested_workspace)
-        .unwrap_or(workspace.is_some());
-    if workspace_changed {
-        let models = Path::new("dinoco/models");
-        if models.exists() {
-            fs::remove_dir_all(models)?;
-        }
-        let generated_mod = Path::new("dinoco/mod.rs");
-        if generated_mod.exists() {
-            fs::remove_file(generated_mod)?;
-        }
-        let stale_flat_file = Path::new("dinoco/models.rs");
-        if stale_flat_file.exists() {
-            fs::remove_file(stale_flat_file)?;
-        }
-    }
-
-    fs::create_dir_all("dinoco/models")?;
-    let stale_flat_file = Path::new("dinoco/models.rs");
-    if stale_flat_file.exists() {
-        fs::remove_file(stale_flat_file)?;
-    }
-
-    let mut generated = build_schema(schema);
-    apply_transformer(&mut generated, transformer);
-
-    fs::write("dinoco/models/mod.rs", render_models_mod_from(&generated))?;
-    for model in &generated.models {
-        fs::write(
-            format!("dinoco/models/{}.rs", to_snake_case(&model.name)),
-            render_model_source(model, &generated.imports_for(&model.imports)),
-        )?;
-    }
-    for join in implicit_many_to_many_joins(schema) {
-        let legacy_join_file = format!("dinoco/models/{}.rs", to_snake_case(&join.rust_name));
-        if Path::new(&legacy_join_file).exists() {
-            fs::remove_file(legacy_join_file)?;
-        }
-    }
-    fs::write("dinoco/mod.rs", render_dinoco_mod_for(schema, workspace, ProjectModules::detect()))?;
-    fs::write(marker, requested_workspace)?;
-    Ok(())
 }
 
 pub fn render_models(schema: &Schema) -> String {
@@ -137,10 +57,12 @@ pub fn render_models_mod(schema: &Schema) -> String {
 /// Renders `dinoco/models/mod.rs` (the enums and the module list) from an
 /// already transformed [`tf::Schema`].
 pub fn render_models_mod_from(schema: &tf::Schema) -> String {
-    let mut imports = schema.imports.iter().cloned().collect::<BTreeSet<_>>();
-    for item in &schema.enums {
-        imports.extend(item.imports.iter().cloned());
-    }
+    let imports = schema
+        .imports
+        .iter()
+        .chain(schema.enums.iter().flat_map(|item| item.imports.iter()))
+        .map(tf::normalize_import)
+        .collect::<BTreeSet<_>>();
 
     let mut out = String::new();
     for import in &imports {
@@ -189,37 +111,31 @@ fn build_enum(item: &dinoco_compiler::EnumDef) -> tf::Enum {
         .iter()
         .enumerate()
         .map(|(index, value)| {
-            let mut attributes = Vec::new();
+            let mut attrs = tf::Attributes::new();
             if index == 0 {
-                attributes.push("#[default]".to_string());
+                attrs.push(tf::Attribute::new("default"));
             }
-            attributes.push(format!("#[dinoco(value = \"{}\")]", escape_rust_string(value)));
-            attributes.push(format!("#[serde(rename = \"{}\")]", escape_rust_string(value)));
-            tf::Variant { name: to_pascal_case(value), value: value.clone(), attributes }
+            attrs.push(tf::Attribute::new("dinoco").meta("value", value.as_str()));
+            attrs.push(tf::Attribute::new("serde").meta("rename", value.as_str()));
+            tf::Variant { name: to_pascal_case(value), value: value.clone(), attrs }
         })
         .collect();
 
-    tf::Enum {
-        name: item.name.clone(),
-        derives: [
-            "Debug",
-            "Clone",
-            "Copy",
-            "PartialEq",
-            "Eq",
-            "Default",
-            "::dinoco::serde::Serialize",
-            "::dinoco::serde::Deserialize",
-            "::dinoco::DinocoEnum",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect(),
-        attributes: vec!["#[serde(crate = \"::dinoco::serde\")]".to_string()],
-        imports: Vec::new(),
-        variants,
-        impls: Vec::new(),
-    }
+    let mut attrs = tf::Attributes::new();
+    attrs.push(tf::Attribute::derives([
+        "Debug",
+        "Clone",
+        "Copy",
+        "PartialEq",
+        "Eq",
+        "Default",
+        "::dinoco::serde::Serialize",
+        "::dinoco::serde::Deserialize",
+        "::dinoco::DinocoEnum",
+    ]));
+    attrs.push(tf::Attribute::new("serde").meta("crate", "::dinoco::serde"));
+
+    tf::Enum { name: item.name.clone(), attrs, variants, impls: tf::Impls::default(), imports: tf::Imports::default() }
 }
 
 fn build_model(model: &Model, schema: &Schema) -> tf::Model {
@@ -232,233 +148,103 @@ fn build_model(model: &Model, schema: &Schema) -> tf::Model {
     let mut fields = Vec::new();
     let mut relations = Vec::new();
     for field in &model.fields {
-        let attributes = field_attributes(model, field, schema);
         let (ty, nullable) = rust_type_parts(model, field, schema);
+        let ty = tf::Type::parse(ty);
         if field.is_relation(schema) {
+            let (attrs, kind) = field_attributes(model, field, schema, None);
+            let ty = if field.ty.list { tf::Type::vec(ty) } else { tf::Type::option(ty) };
             relations.push(tf::Relation {
                 name: field.name.clone(),
                 target: field.ty.name.clone(),
-                list: field.ty.list,
-                nullable,
-                ty: ty.into(),
-                attributes,
+                kind: kind.unwrap_or(tf::RelationKind::ManyToOne),
+                ty,
+                attrs,
             });
         } else {
-            fields.push(tf::Field { name: field.name.clone(), ty: ty.into(), nullable, attributes });
+            let column = build_column(model, field, schema);
+            let (attrs, _) = field_attributes(model, field, schema, Some(&column));
+            let ty = if nullable { tf::Type::option(ty) } else { ty };
+            fields.push(tf::Field { name: field.name.clone(), ty, attrs, column });
         }
     }
     for field in many_to_many_virtual_fields(model, schema) {
-        fields.push(tf::Field {
-            name: field.name,
-            ty: field.ty.into(),
+        let mut attrs = tf::Attributes::new();
+        attrs.push(
+            tf::Attribute::new("dinoco")
+                .flag("many_to_many_key")
+                .meta("join_table", field.join_table.as_str())
+                .meta("parent_field", field.parent_field.as_str())
+                .meta("join_parent_field", field.join_parent_field.as_str())
+                .meta("join_child_field", field.join_child_field.as_str()),
+        );
+        let column = tf::Column {
+            name: field.name.clone(),
+            schema_type: field.target,
+            kind: tf::ColumnKind::ManyToManyKey,
+            list: false,
             nullable: true,
-            attributes: vec![format!(
-                "#[dinoco(many_to_many_key, join_table = \"{}\", parent_field = \"{}\", join_parent_field = \"{}\", join_child_field = \"{}\")]",
-                escape_rust_string(&field.join_table),
-                escape_rust_string(&field.parent_field),
-                escape_rust_string(&field.join_parent_field),
-                escape_rust_string(&field.join_child_field),
-            )],
-        });
+            primary_key: false,
+            unique: false,
+            default: None,
+        };
+        fields.push(tf::Field { name: field.name, ty: tf::Type::option(tf::Type::parse(field.ty)), attrs, column });
     }
 
     let table_name = model_table_name(model);
-    let mut attributes = vec![
-        "#[serde(crate = \"::dinoco::serde\")]".to_string(),
-        format!("#[dinoco(table_name = \"{}\")]", escape_rust_string(&table_name)),
-    ];
+    let mut attrs = tf::Attributes::new();
+    attrs.push(tf::Attribute::derives(derives));
+    attrs.push(tf::Attribute::new("serde").meta("crate", "::dinoco::serde"));
+    attrs.push(tf::Attribute::new("dinoco").meta("table_name", table_name.as_str()));
     if model.watches_changes() {
-        attributes.push("#[dinoco(watch_changes)]".to_string());
+        attrs.push(tf::Attribute::new("dinoco").flag("watch_changes"));
     }
+
     tf::Model {
         name: model.name.clone(),
-        derives: derives.into_iter().map(str::to_string).collect(),
-        attributes,
         table_name,
-        imports: Vec::new(),
+        attrs,
         fields,
         relations,
-        impls: Vec::new(),
+        impls: tf::Impls::default(),
+        imports: tf::Imports::default(),
     }
 }
 
-pub fn render_dinoco_mod(schema: &Schema) -> String {
-    render_dinoco_mod_for_workspace(schema, None)
+/// What `field` is in the schema, for a scalar or enum field.
+fn build_column(model: &Model, field: &ModelField, schema: &Schema) -> tf::Column {
+    tf::Column {
+        name: field.name.clone(),
+        schema_type: field.ty.name.clone(),
+        kind: if field.is_enum(schema) { tf::ColumnKind::Enum } else { tf::ColumnKind::Scalar },
+        list: field.ty.list,
+        nullable: field.ty.optional,
+        primary_key: is_primary_key_field(model, field),
+        unique: field.attributes.iter().any(|attribute| attribute.name == "unique" && attribute.is_unconditional()),
+        default: column_default(field, schema),
+    }
 }
 
-pub fn render_dinoco_mod_for_workspace(schema: &Schema, workspace: Option<&str>) -> String {
-    render_dinoco_mod_with(schema, workspace, false)
-}
+fn column_default(field: &ModelField, schema: &Schema) -> Option<tf::ColumnDefault> {
+    let default = field.attributes.iter().find(|attr| attr.name == "default")?;
+    let dinoco_compiler::AttributeArgument::Value(value) = default.arguments.first()? else {
+        return None;
+    };
 
-/// Renders `dinoco/mod.rs`. With `transform`, it also declares
-/// `mod transform;` so `dinoco/transform.rs` is part of the application's
-/// module tree and rust-analyzer and `cargo check` understand it. Models are
-/// still generated by the CLI runner, which includes the same file itself.
-pub fn render_dinoco_mod_with(schema: &Schema, workspace: Option<&str>, transform: bool) -> String {
-    render_dinoco_mod_for(schema, workspace, ProjectModules { transform, seed: false })
-}
-
-/// Renders `dinoco/mod.rs`, declaring the project's own `modules`: the
-/// transform, privately (the CLI applies it), and the seed as `pub mod seed`,
-/// which `dinoco seed` calls through this module and the application may call
-/// too.
-pub fn render_dinoco_mod_for(schema: &Schema, workspace: Option<&str>, modules: ProjectModules) -> String {
-    let transform = modules.transform;
-    let config = schema.config();
-    let database = config
-        .and_then(|config| config.entries.iter().find(|entry| entry.key == "database"))
-        .and_then(|entry| match &entry.value {
-            ConfigValue::String(value) | ConfigValue::Ident(value) => Some(value.as_str()),
-            _ => None,
-        })
-        .unwrap_or("sqlite");
-    let connection = config
-        .and_then(|config| config.entries.iter().find(|entry| entry.key == "connection"))
-        .and_then(|entry| match &entry.value {
-            ConfigValue::String(value) | ConfigValue::Ident(value) => Some(value.as_str()),
-            _ => None,
-        })
-        .unwrap_or("direct");
-    let database_url_env = config
-        .and_then(|config| config.entries.iter().find(|entry| entry.key == "database_url"))
-        .and_then(|entry| match &entry.value {
-            ConfigValue::Env(value) => Some(value.as_str()),
-            _ => None,
-        })
-        .unwrap_or("DATABASE_URL");
-    let with_logger = config
-        .and_then(|config| config.entries.iter().find(|entry| entry.key == "with_logger"))
-        .and_then(|entry| match &entry.value {
-            ConfigValue::Boolean(value) => Some(*value),
-            _ => None,
-        })
-        .unwrap_or(false);
-    let min_connection = config_integer(config, "min_connection").unwrap_or(2);
-    let max_connection = config_integer(config, "max_connection").unwrap_or(10);
-    let read_replica_envs = config_env_array(config, "read_replicas");
-    let replication_url_env = config
-        .and_then(|config| config.entries.iter().find(|entry| entry.key == "replication_url"))
-        .and_then(|entry| match &entry.value {
-            ConfigValue::Env(value) => Some(value.as_str()),
-            _ => None,
-        });
-
-    let mut out = String::from("#![allow(unused)]\n\n");
-    out.push_str("pub mod models;\n");
-    if transform {
-        out.push_str(
-            "\n/// `dinoco/transform.rs`, declared so editors and `cargo check` analyze it; the\n\
-             /// Dinoco CLI applies it when generating models.\n",
-        );
-        out.push_str("mod transform;\n");
-    }
-    if modules.seed {
-        out.push_str("\n/// `dinoco/seed.rs` (or `dinoco/seed/mod.rs`), run by `dinoco seed`.\n");
-        out.push_str("pub mod seed;\n");
-        out.push_str(
-            "\n/// Where `dinoco seed` runs the seed: it compiles this crate for its tests, so\n\
-             /// the seed sees every item of the crate under `crate::`, and runs only this\n\
-             /// test. Under a plain `cargo test -- --ignored` it does nothing.\n",
-        );
-        out.push_str("#[cfg(test)]\n#[test]\n#[ignore = \"run by `dinoco seed`\"]\n");
-        out.push_str(&format!("fn {SEED_TEST}() -> ::dinoco::anyhow::Result<()> {{\n"));
-        out.push_str("    ::dinoco::__run_seed(|client| async move { seed::seed(&client).await })\n}\n");
-    }
-    out.push_str("\npub use models::*;\n\n");
-    out.push_str(
-        "/// Connects to the database configured in `schema.dinoco`. When this crate is\n\
-         /// compiled for its own tests (`cfg(test)`), it returns [`connect_test`]\n\
-         /// instead, so code under test never reaches the real database.\n",
-    );
-    out.push_str("pub async fn connect() -> ::dinoco::anyhow::Result<::dinoco::DinocoClient> {\n");
-    out.push_str(
-        "    if cfg!(test) {\n        return connect_test().await;\n    }\n\n    connect_database().await\n}\n\n",
-    );
-    let workspace_call = workspace
-        .map(|workspace| format!("\n        .workspace(\"{}\")", escape_rust_string(workspace)))
-        .unwrap_or_default();
-    out.push_str(
-        "/// A fresh in-memory SQLite database with every table of `schema.dinoco`,\n\
-         /// isolated from every other call. See `dinoco::create_test_ambient`.\n",
-    );
-    out.push_str(&format!(
-        "pub async fn connect_test() -> ::dinoco::anyhow::Result<::dinoco::DinocoClient> {{\n    ::dinoco::TestAmbient::new()\n        .schema(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/dinoco/schema.dinoco\")){workspace_call}\n        .create()\n        .await\n}}\n\n"
-    ));
-    out.push_str("/// Connects to the configured database, even under `cfg(test)`.\n");
-    out.push_str("pub async fn connect_database() -> ::dinoco::anyhow::Result<::dinoco::DinocoClient> {\n");
-    out.push_str(&format!("    let database_url = std::env::var(\"{database_url_env}\")?;\n"));
-    match database {
-        "postgresql" | "postgres" if connection == "pgbouncer" => out.push_str(
-            "    let adapter = ::dinoco::PgBouncerAdapter::new(database_url).await?;\n    let client = ::dinoco::DinocoClient::new(::dinoco::Backend::PgBouncer(adapter));\n",
-        ),
-        "postgresql" | "postgres" => out.push_str(&format!(
-            "    let adapter = ::dinoco::PostgresAdapter::direct_with_pool(database_url, {min_connection}, {max_connection}).await?;\n    let client = ::dinoco::DinocoClient::new(::dinoco::Backend::Postgres(adapter));\n"
-        )),
-        "mysql" => out.push_str(
-            "    let adapter = ::dinoco::MySqlAdapter::new(database_url);\n    let client = ::dinoco::DinocoClient::new(::dinoco::Backend::Mysql(adapter));\n",
-        ),
-        _ => out.push_str(
-            "    let adapter = <::dinoco::SqliteAdapter as ::dinoco::DinocoAdapter>::new(database_url).await.map_err(::dinoco::anyhow::Error::msg)?;\n    let client = ::dinoco::DinocoClient::new(::dinoco::Backend::Sqlite(adapter));\n",
-        ),
-    }
-    out.push_str("    let read_replicas = vec![\n");
-    for env_name in read_replica_envs {
-        let env_name = escape_rust_string(env_name);
-        match database {
-            "postgresql" | "postgres" if connection == "pgbouncer" => out.push_str(&format!(
-                "        ::dinoco::Backend::PgBouncer(::dinoco::PgBouncerAdapter::new(std::env::var(\"{env_name}\")?).await?),\n"
-            )),
-            "postgresql" | "postgres" => out.push_str(&format!(
-                "        ::dinoco::Backend::Postgres(::dinoco::PostgresAdapter::direct_with_pool(std::env::var(\"{env_name}\")?, {min_connection}, {max_connection}).await?),\n"
-            )),
-            "mysql" => out.push_str(&format!(
-                "        ::dinoco::Backend::Mysql(::dinoco::MySqlAdapter::new(std::env::var(\"{env_name}\")?)),\n"
-            )),
-            _ => out.push_str(&format!(
-                "        ::dinoco::Backend::Sqlite(<::dinoco::SqliteAdapter as ::dinoco::DinocoAdapter>::new(std::env::var(\"{env_name}\")?).await.map_err(::dinoco::anyhow::Error::msg)?),\n"
-            )),
-        }
-    }
-    out.push_str("    ];\n");
-    match replication_url_env {
-        // `dinoco::watch` connects as the replication user; an application
-        // that does not watch can run without the variable.
-        Some(env_name) => {
-            out.push_str(&format!(
-                "    let client = client.with_read_replicas(read_replicas).with_logger({with_logger});\n"
-            ));
-            out.push_str(&format!(
-                "    Ok(match std::env::var(\"{}\") {{\n        Ok(url) => client.with_replication_url(url),\n        Err(_) => client,\n    }})\n",
-                escape_rust_string(env_name)
-            ));
-        }
-        None => out.push_str(&format!("    Ok(client.with_read_replicas(read_replicas).with_logger({with_logger}))\n")),
-    }
-    out.push_str("}\n");
-    out
-}
-
-fn config_integer(config: Option<&dinoco_compiler::ConfigBlock>, key: &str) -> Option<i64> {
-    config?.entries.iter().find(|entry| entry.key == key).and_then(|entry| match &entry.value {
-        ConfigValue::Integer(value) => Some(*value),
-        _ => None,
+    Some(match value {
+        AttributeValue::Call { name, .. } => match name.as_str() {
+            "uuid" => tf::ColumnDefault::Uuid,
+            "snowflake" => tf::ColumnDefault::Snowflake,
+            "autoincrement" => tf::ColumnDefault::Autoincrement,
+            "now" => tf::ColumnDefault::Now,
+            _ => return None,
+        },
+        AttributeValue::Ident(value) if value == "true" || value == "false" => tf::ColumnDefault::Bool(value == "true"),
+        AttributeValue::Ident(value) if field.is_enum(schema) => tf::ColumnDefault::Enum(to_pascal_case(value)),
+        AttributeValue::Ident(value) if value.parse::<f64>().is_ok() => tf::ColumnDefault::Number(value.clone()),
+        AttributeValue::Ident(value) => tf::ColumnDefault::Expr(value.clone()),
+        AttributeValue::String(value) => tf::ColumnDefault::Str(value.clone()),
+        _ => return None,
     })
-}
-
-fn config_env_array<'a>(config: Option<&'a dinoco_compiler::ConfigBlock>, key: &str) -> Vec<&'a str> {
-    config
-        .and_then(|config| config.entries.iter().find(|entry| entry.key == key))
-        .and_then(|entry| match &entry.value {
-            ConfigValue::Array(values) => Some(values),
-            _ => None,
-        })
-        .into_iter()
-        .flatten()
-        .filter_map(|value| match value {
-            ConfigValue::Env(name) => Some(name.as_str()),
-            _ => None,
-        })
-        .collect()
 }
 
 pub fn render_schema_snapshot(schema: &Schema) -> String {
@@ -624,87 +410,62 @@ fn has_default_call(field: &ModelField, name: &str) -> bool {
     )
 }
 
-fn field_attributes(model: &Model, field: &ModelField, schema: &Schema) -> Vec<String> {
-    let mut attrs = Vec::new();
-    let mut dinoco_attrs = Vec::new();
+/// The `#[dinoco(...)]` attribute of a field, and for a relation its kind.
+/// `column` is the field's column, for a scalar or enum field.
+fn field_attributes(
+    model: &Model,
+    field: &ModelField,
+    schema: &Schema,
+    column: Option<&tf::Column>,
+) -> (tf::Attributes, Option<tf::RelationKind>) {
+    let mut dinoco = tf::Attribute::new("dinoco");
+    let mut kind = None;
 
     if is_primary_key_field(model, field) {
-        dinoco_attrs.push("primary_key".to_string());
+        dinoco.push(tf::Meta::path("primary_key"));
     }
 
     // The derive cannot discover whether an arbitrary Rust path names an enum.
     // Preserve that schema information explicitly so `Option<MyEnum>` is not
     // mistaken for an optional relation by the generated Entity implementation.
     if field.is_enum(schema) {
-        dinoco_attrs.push("enum".to_string());
+        dinoco.push(tf::Meta::path("enum"));
     }
 
     if field.attributes.iter().any(|attr| attr.name == "updated_at") {
-        dinoco_attrs.push("updated_at".to_string());
+        dinoco.push(tf::Meta::path("updated_at"));
     }
 
     if field.attributes.iter().any(|attr| attr.name == "fulltext") {
-        dinoco_attrs.push("fulltext".to_string());
+        dinoco.push(tf::Meta::path("fulltext"));
     } else if let Some(fields) = model
         .attributes("fulltexts")
         .filter_map(|attribute| attribute.field_names())
         .find(|fields| fields.contains(&field.name.as_str()))
     {
-        dinoco_attrs.push(format!("fulltext = \"{}\"", fields.join(",")));
+        dinoco.push(tf::Meta::name_value("fulltext", fields.join(",")));
     }
 
-    if let Some(default) = field.attributes.iter().find(|attr| attr.name == "default")
-        && let Some(value) = default.arguments.first()
-    {
-        match value {
-            dinoco_compiler::AttributeArgument::Value(AttributeValue::Call { name, .. }) if name == "uuid" => {
-                dinoco_attrs.push("auto_generate = uuid".to_string());
+    if let Some(column) = column {
+        match column.default() {
+            Some(tf::ColumnDefault::Uuid) => {
+                dinoco.push(tf::Meta::name_value("auto_generate", tf::Value::expr("uuid")))
             }
-            dinoco_compiler::AttributeArgument::Value(AttributeValue::Call { name, .. }) if name == "snowflake" => {
-                dinoco_attrs.push("auto_generate = snowflake".to_string());
+            Some(tf::ColumnDefault::Snowflake) => {
+                dinoco.push(tf::Meta::name_value("auto_generate", tf::Value::expr("snowflake")))
             }
-            dinoco_compiler::AttributeArgument::Value(AttributeValue::Call { name, .. }) if name == "autoincrement" => {
-                dinoco_attrs.push("auto_generate = autoincrement".to_string());
+            Some(tf::ColumnDefault::Autoincrement) => {
+                dinoco.push(tf::Meta::name_value("auto_generate", tf::Value::expr("autoincrement")))
             }
-            dinoco_compiler::AttributeArgument::Value(AttributeValue::Call { name, .. }) if name == "now" => {
-                let now = if field.ty.name == "Date" {
-                    "::dinoco::chrono::Utc::now().date_naive()"
-                } else {
-                    "::dinoco::chrono::Utc::now()"
-                };
-                if field.ty.optional {
-                    dinoco_attrs.push(format!("default = ::core::option::Option::Some({now})"));
-                } else {
-                    dinoco_attrs.push(format!("default = {now}"));
+            Some(default) => {
+                if let Some(value) = column.default_expression() {
+                    let wrap =
+                        column.is_nullable() && matches!(default, tf::ColumnDefault::Now | tf::ColumnDefault::Enum(_));
+                    let value = if wrap { format!("::core::option::Option::Some({value})") } else { value };
+                    dinoco.push(tf::Meta::name_value("default", tf::Value::Expr(value)));
                 }
             }
-            dinoco_compiler::AttributeArgument::Value(AttributeValue::Ident(value))
-                if value == "true" || value == "false" =>
-            {
-                dinoco_attrs.push(format!("default = {value}"));
-            }
-            dinoco_compiler::AttributeArgument::Value(AttributeValue::Ident(value)) if field.is_enum(schema) => {
-                let value = format!("{}::{}", field.ty.name, to_pascal_case(value));
-                if field.ty.optional {
-                    dinoco_attrs.push(format!("default = ::core::option::Option::Some({value})"));
-                } else {
-                    dinoco_attrs.push(format!("default = {value}"));
-                }
-            }
-            // A whole number on a `Float` field must be an `f64` literal in Rust.
-            dinoco_compiler::AttributeArgument::Value(AttributeValue::Ident(value))
-                if field.ty.name == "Float"
-                    && value.trim_start_matches('-').bytes().all(|byte| byte.is_ascii_digit()) =>
-            {
-                dinoco_attrs.push(format!("default = {value}.0"));
-            }
-            dinoco_compiler::AttributeArgument::Value(AttributeValue::Ident(value)) => {
-                dinoco_attrs.push(format!("default = {value}"));
-            }
-            dinoco_compiler::AttributeArgument::Value(AttributeValue::String(value)) => {
-                dinoco_attrs.push(format!("default = ::std::string::String::from(\"{}\")", escape_rust_string(value)));
-            }
-            _ => {}
+            None => {}
         }
     }
 
@@ -713,15 +474,17 @@ fn field_attributes(model: &Model, field: &ModelField, schema: &Schema) -> Vec<S
         let fields = relation.and_then(|relation| relation.argument("fields")).and_then(first_array_ident);
         let references = relation.and_then(|relation| relation.argument("references")).and_then(first_array_ident);
         let many_to_many = implicit_many_to_many_field(model, field, schema);
+        let mut inverse = false;
         let (relation_kind, foreign_key, relation_reference) = if field.ty.list {
             if let (Some(parent_field), Some(child_field)) = (fields, references) {
-                ("one_to_many", Some(child_field), Some(parent_field))
+                (tf::RelationKind::OneToMany, Some(child_field), Some(parent_field))
             } else if let Some((child_field, parent_field)) = inverse_relation_fields(model, field, schema) {
-                ("one_to_many", Some(child_field), Some(parent_field))
+                (tf::RelationKind::OneToMany, Some(child_field), Some(parent_field))
             } else if let Some(many_to_many) = &many_to_many {
-                ("many_to_many", Some(many_to_many.child_field.clone()), Some(many_to_many.parent_field.clone()))
+                let (child_field, parent_field) = (many_to_many.child_field.clone(), many_to_many.parent_field.clone());
+                (tf::RelationKind::ManyToMany, Some(child_field), Some(parent_field))
             } else {
-                ("many_to_many", None, None)
+                (tf::RelationKind::ManyToMany, None, None)
             }
         } else if fields.is_none()
             && let Some((foreign_key, references)) = inverse_relation_fields(model, field, schema)
@@ -729,34 +492,44 @@ fn field_attributes(model: &Model, field: &ModelField, schema: &Schema) -> Vec<S
             // The opposite side owns the foreign key: the only singular relation
             // without fields/references the compiler accepts is the non-owning
             // side of a one-to-one.
-            ("one_to_one, inverse", Some(foreign_key), Some(references))
+            inverse = true;
+            (tf::RelationKind::OneToOne, Some(foreign_key), Some(references))
         } else if relation_is_unique(model, field, fields.as_deref()) {
-            ("one_to_one", fields, references)
+            (tf::RelationKind::OneToOne, fields, references)
         } else {
-            ("many_to_one", fields, references)
+            (tf::RelationKind::ManyToOne, fields, references)
         };
 
-        dinoco_attrs.push(relation_kind.to_string());
+        dinoco.push(tf::Meta::path(match relation_kind {
+            tf::RelationKind::OneToOne => "one_to_one",
+            tf::RelationKind::ManyToOne => "many_to_one",
+            tf::RelationKind::OneToMany => "one_to_many",
+            tf::RelationKind::ManyToMany => "many_to_many",
+        }));
+        if inverse {
+            dinoco.push(tf::Meta::path("inverse"));
+        }
+        kind = Some(relation_kind);
         if let Some(name) = relation.and_then(relation_name) {
-            dinoco_attrs.push(format!("relation_name = \"{name}\""));
+            dinoco.push(tf::Meta::name_value("relation_name", name));
         }
         if let Some(many_to_many) = many_to_many {
-            dinoco_attrs.push(format!("join_table = \"{}\"", many_to_many.join_table));
-            dinoco_attrs.push(format!("parent_field = \"{}\"", many_to_many.parent_field));
-            dinoco_attrs.push(format!("join_parent_field = \"{}\"", many_to_many.join_parent_field));
-            dinoco_attrs.push(format!("join_child_field = \"{}\"", many_to_many.join_child_field));
+            dinoco.push(tf::Meta::name_value("join_table", many_to_many.join_table));
+            dinoco.push(tf::Meta::name_value("parent_field", many_to_many.parent_field));
+            dinoco.push(tf::Meta::name_value("join_parent_field", many_to_many.join_parent_field));
+            dinoco.push(tf::Meta::name_value("join_child_field", many_to_many.join_child_field));
         }
         if let (Some(foreign_key), Some(references)) = (foreign_key, relation_reference) {
-            dinoco_attrs.push(format!("foreign_key = \"{foreign_key}\""));
-            dinoco_attrs.push(format!("references = \"{references}\""));
+            dinoco.push(tf::Meta::name_value("foreign_key", foreign_key));
+            dinoco.push(tf::Meta::name_value("references", references));
         }
     }
 
-    if !dinoco_attrs.is_empty() {
-        attrs.push(format!("#[dinoco({})]", dinoco_attrs.join(", ")));
+    let mut attrs = tf::Attributes::new();
+    if !dinoco.metas().is_empty() {
+        attrs.push(dinoco);
     }
-
-    attrs
+    (attrs, kind)
 }
 
 fn is_primary_key_field(model: &Model, field: &ModelField) -> bool {
@@ -937,6 +710,8 @@ struct ManyToManyField {
 struct ManyToManyVirtualField {
     name: String,
     ty: String,
+    /// The related model.
+    target: String,
     join_table: String,
     parent_field: String,
     join_parent_field: String,
@@ -968,6 +743,7 @@ fn many_to_many_virtual_fields(model: &Model, schema: &Schema) -> Vec<ManyToMany
         fields.push(ManyToManyVirtualField {
             name,
             ty: model_primary_rust_type(schema, &target.name),
+            target: target.name.clone(),
             join_table: metadata.join_table,
             parent_field: metadata.parent_field,
             join_parent_field: metadata.join_parent_field,
@@ -1021,7 +797,9 @@ fn implicit_many_to_many_field(model: &Model, field: &ModelField, schema: &Schem
     })
 }
 
-fn implicit_many_to_many_joins(schema: &Schema) -> Vec<ManyToManyJoin> {
+/// The join tables of the schema's implicit many-to-many relations, each
+/// renderable with [`render_many_to_many_join_file`].
+pub fn implicit_many_to_many_joins(schema: &Schema) -> Vec<ManyToManyJoin> {
     let mut seen = BTreeSet::new();
     let mut joins = Vec::new();
     let model_names = schema.models().map(|model| model.name.as_str()).collect::<BTreeSet<_>>();
@@ -1116,10 +894,3 @@ fn fit_identifier(schema: &Schema, name: String) -> String {
     }
 }
 
-#[allow(dead_code)]
-fn ensure_parent(path: &Path) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}

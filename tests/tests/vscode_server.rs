@@ -4,8 +4,8 @@ use std::fs;
 use dinoco_vscode::document::DocumentIndex;
 use dinoco_vscode::server::{
     SEMANTIC_MODIFIER_DECLARATION, SEMANTIC_TOKEN_ENUM_MEMBER, SEMANTIC_TOKEN_PROPERTY, SEMANTIC_TOKEN_TYPE,
-    compile_error_diagnostic, edit_distance, encode_semantic_tokens, format_document_source, import_diagnostics,
-    is_main_schema, semantic_token_spans, unknown_type_fix,
+    compile_error_diagnostic, edit_distance, encode_semantic_tokens, format_document_source, is_main_schema,
+    semantic_token_spans, unknown_type_fix,
 };
 use dinoco_vscode::tower_lsp_server::ls_types::{Diagnostic, NumberOrString, Position, Range, Uri};
 use dinoco_vscode::workspace::{WorkspaceCache, canonical_path};
@@ -20,25 +20,30 @@ fn only_schema_dinoco_is_treated_as_the_database_entrypoint() {
 }
 
 #[test]
-fn formatting_imported_snowflake_models_does_not_require_project_config() {
-    let uri = "file:///project/dinoco/models/account.dinoco".parse::<Uri>().unwrap();
+fn formatting_a_models_file_needs_no_database() {
+    let uri = "file:///project/dinoco/entities/account.dinoco".parse::<Uri>().unwrap();
     let source = "model Account{id Integer @id @default(snowflake())}";
 
     let formatted = format_document_source(&uri, source, &dinoco_formatter::FormatterConfig::default())
-        .expect("imported document should format");
+        .expect("a models file formats alone");
 
-    assert!(formatted.contains("@default(snowflake())"));
+    assert!(formatted.contains("@default(snowflake())"), "{formatted}");
 }
 
 #[test]
-fn formatting_main_snowflake_models_still_requires_project_config() {
+fn formatting_schema_dinoco_lays_out_its_databases() {
     let uri = "file:///project/dinoco/schema.dinoco".parse::<Uri>().unwrap();
-    let source = "model Account{id Integer @id @default(snowflake())}";
+    let config = dinoco_formatter::FormatterConfig::default();
+    let source = "database Main{database=\"sqlite\" database_url=env(\"DATABASE_URL\") models_folder=\"entities\"}\nworkspace{dev{database Main}}";
 
-    let error = format_document_source(&uri, source, &dinoco_formatter::FormatterConfig::default())
-        .expect_err("main schema must still validate project config");
+    let formatted = format_document_source(&uri, source, &config).expect("schema.dinoco formats");
 
-    assert!(error.message.contains("snowflake_node_id"));
+    assert!(formatted.starts_with("database Main {\n"), "{formatted}");
+    assert!(formatted.contains("models_folder"), "{formatted}");
+    assert!(formatted.contains("workspace {\n"), "{formatted}");
+    assert_eq!(format_document_source(&uri, &formatted, &config).expect("formats again"), formatted);
+    // Syntax only: the models_folder doesn't have to exist to format.
+    assert!(format_document_source(&uri, "database Main {", &config).is_err());
 }
 
 #[test]
@@ -58,84 +63,101 @@ fn edit_distance_handles_insertions() {
     assert_eq!(edit_distance("strng", "string"), 1);
 }
 
-#[test]
-fn project_compile_errors_are_published_at_the_imported_file() {
+const SCHEMA: &str = "database Main {\n    database      = \"sqlite\"\n    database_url  = env(\"DATABASE_URL\")\n    models_folder = \"entities\"\n}\n";
+
+fn project_with(files: &[(&str, &str)]) -> (tempfile::TempDir, std::path::PathBuf) {
     let project = tempdir().expect("project");
-    let root = project.path().join("schema.dinoco");
-    let child = project.path().join("business.dinoco");
-    fs::write(&root, "import { Business } from \"business.dinoco\"\n").expect("root");
-    fs::write(
-        &child,
+    let dinoco = project.path().join("dinoco");
+    fs::create_dir_all(dinoco.join("entities")).expect("entities");
+    fs::write(dinoco.join("schema.dinoco"), SCHEMA).expect("schema");
+    for (path, source) in files {
+        fs::write(dinoco.join(path), source).expect("models file");
+    }
+    let root = canonical_path(&dinoco.join("schema.dinoco")).expect("canonical root");
+    (project, root)
+}
+
+fn first_error(root: &std::path::Path) -> dinoco_compiler::CompileError {
+    let project = dinoco_compiler::compile_project(root).expect("schema.dinoco");
+    project.compile_database("Main").expect_err("models error")
+}
+
+#[test]
+fn project_compile_errors_are_published_at_the_models_file() {
+    let (_project, root) = project_with(&[(
+        "entities/business.dinoco",
         "model Business {\n    id String @id\n    account Account @relation(fields: [id], references: [id])\n}\n",
-    )
-    .expect("child");
-    let root = canonical_path(&root).expect("canonical root");
+    )]);
     let mut cache = WorkspaceCache::default();
     let graph = cache.load_graph(&root, &HashMap::new());
-    let error = dinoco_compiler::compile_file(&root).expect_err("project error");
 
-    let (uri, diagnostic) = compile_error_diagnostic(&root, &graph, error).expect("diagnostic");
+    let (uri, diagnostic) = compile_error_diagnostic(&root, &graph, first_error(&root)).expect("diagnostic");
 
+    let child = root.parent().expect("dinoco").join("entities/business.dinoco");
     assert_eq!(uri.to_file_path().expect("file uri"), canonical_path(&child).expect("canonical child"));
     assert_eq!(diagnostic.range.start.line, 2);
     assert_eq!(diagnostic.code, Some(NumberOrString::String("dinoco.project".to_string())));
 }
 
 #[test]
-fn import_diagnostics_select_the_missing_symbol_or_path() {
-    let project = tempdir().expect("project");
-    let root = project.path().join("schema.dinoco");
-    let child = project.path().join("models.dinoco");
-    fs::write(&child, "model Present { id String @id }\n").expect("child");
-    fs::write(&root, "import { Missing } from \"./models.dinoco\"\n").expect("root");
-
-    let root = canonical_path(&root).expect("canonical root");
+fn compiler_checks_reach_the_editor_through_the_project() {
+    let (_project, root) = project_with(&[(
+        "entities/article.dinoco",
+        "model Article {\n    id         String   @id\n    updated_at DateTime @updated_at\n}\n",
+    )]);
     let mut cache = WorkspaceCache::default();
     let graph = cache.load_graph(&root, &HashMap::new());
-    let error = dinoco_compiler::compile_file(&root).expect_err("missing symbol");
-    let (_, diagnostic) = compile_error_diagnostic(&root, &graph, error).expect("symbol diagnostic");
-    assert_eq!(diagnostic.range, Range::new(Position::new(0, 9), Position::new(0, 16)));
-    let live = import_diagnostics(&root, &graph.files[&root], &graph);
-    assert_eq!(live.len(), 1);
-    assert_eq!(live[0].code, Some(NumberOrString::String("dinoco.importSymbolNotFound".to_string())));
-    assert_eq!(live[0].range, diagnostic.range);
 
-    fs::write(&root, "import { Present } from \"../missing.dinoco\"\n").expect("missing path");
-    let mut cache = WorkspaceCache::default();
-    let graph = cache.load_graph(&root, &HashMap::new());
-    let error = dinoco_compiler::compile_file(&root).expect_err("missing file");
-    let (_, diagnostic) = compile_error_diagnostic(&root, &graph, error).expect("path diagnostic");
-    assert_eq!(diagnostic.range, Range::new(Position::new(0, 25), Position::new(0, 42)));
-    let live = import_diagnostics(&root, &graph.files[&root], &graph);
-    assert_eq!(live.len(), 1);
-    assert_eq!(live[0].code, Some(NumberOrString::String("dinoco.importFileNotFound".to_string())));
-    assert_eq!(live[0].range, diagnostic.range);
+    let (uri, diagnostic) = compile_error_diagnostic(&root, &graph, first_error(&root)).expect("diagnostic");
+
+    assert!(uri.path().as_str().ends_with("entities/article.dinoco"), "{uri:?}");
+    assert_eq!(diagnostic.range.start.line, 2);
+    assert!(
+        diagnostic.message.contains("@updated_at on `Article.updated_at` requires @default(now())"),
+        "{}",
+        diagnostic.message
+    );
 }
 
 #[test]
-fn live_import_diagnostics_follow_transitive_content_changes() {
-    let project = tempdir().expect("project");
-    let root = project.path().join("schema.dinoco");
-    let first = project.path().join("first.dinoco");
-    let second = project.path().join("second.dinoco");
-    fs::write(&root, "import { First } from \"./first.dinoco\"\n").expect("root");
-    fs::write(&first, "import { Second } from \"./second.dinoco\"\nmodel First { id String @id second Second? }\n")
-        .expect("first");
-    fs::write(&second, "model Second { id String @id }\n").expect("second");
-    let root = canonical_path(&root).expect("root path");
-    let first = canonical_path(&first).expect("first path");
-
+fn a_type_declared_twice_points_at_both_files() {
+    let (_project, root) = project_with(&[
+        ("entities/account.dinoco", "model Account {\n    id String @id\n}\n"),
+        ("entities/legacy.dinoco", "\nenum Account {\n    A\n}\n"),
+    ]);
     let mut cache = WorkspaceCache::default();
     let graph = cache.load_graph(&root, &HashMap::new());
-    assert!(graph.files.iter().all(|(path, file)| import_diagnostics(path, file, &graph).is_empty()));
 
-    fs::write(&second, "model Renamed { id String @id }\n").expect("rename second");
-    cache.invalidate(&second);
+    let (uri, diagnostic) = compile_error_diagnostic(&root, &graph, first_error(&root)).expect("diagnostic");
+
+    assert!(diagnostic.message.contains("Type `Account` is declared more than once"), "{}", diagnostic.message);
+    let related = diagnostic.related_information.expect("the other declaration");
+    assert_eq!(related.len(), 1);
+    let files = [uri.path().as_str().to_string(), related[0].location.uri.path().as_str().to_string()];
+    assert!(files.iter().any(|file| file.ends_with("entities/account.dinoco")), "{files:?}");
+    assert!(files.iter().any(|file| file.ends_with("entities/legacy.dinoco")), "{files:?}");
+}
+
+#[test]
+fn schema_dinoco_errors_are_published_at_schema_dinoco() {
+    let project = tempdir().expect("project");
+    let dinoco = project.path().join("dinoco");
+    fs::create_dir_all(&dinoco).expect("dinoco");
+    fs::write(
+        dinoco.join("schema.dinoco"),
+        SCHEMA.replace("    models_folder", "    with_logger = true\n    models_folder"),
+    )
+    .expect("schema");
+    let root = canonical_path(&dinoco.join("schema.dinoco")).expect("root");
+    let mut cache = WorkspaceCache::default();
     let graph = cache.load_graph(&root, &HashMap::new());
-    let diagnostics = import_diagnostics(&first, &graph.files[&first], &graph);
-    assert_eq!(diagnostics.len(), 1);
-    assert_eq!(diagnostics[0].range, Range::new(Position::new(0, 9), Position::new(0, 15)));
-    assert!(diagnostics[0].message.contains("Imported symbol `Second`"));
+    let error = dinoco_compiler::compile_project(&root).expect_err("removed setting");
+
+    let (uri, diagnostic) = compile_error_diagnostic(&root, &graph, error).expect("diagnostic");
+
+    assert_eq!(uri.to_file_path().expect("file uri"), root);
+    assert_eq!(diagnostic.range.start.line, 3);
+    assert!(diagnostic.message.contains("moved out of the schema"), "{}", diagnostic.message);
 }
 
 #[test]

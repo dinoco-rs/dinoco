@@ -128,7 +128,7 @@ async fn test_ambient_builds_the_schema_in_an_isolated_memory_database() -> anyh
 #[tokio::test]
 async fn test_ambient_creates_enums_defaults_and_composite_indexes() -> anyhow::Result<()> {
     let client = ambient().await?;
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("the test ambient is SQLite") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("the test ambient is SQLite") };
 
     let tables = adapter
         .query_count(
@@ -218,46 +218,95 @@ async fn test_ambients_run_in_parallel_without_sharing_rows() -> anyhow::Result<
     Ok(())
 }
 
-#[tokio::test]
-async fn test_ambient_applies_the_workspace_and_its_config() -> anyhow::Result<()> {
-    let dir = std::env::temp_dir().join(format!("dinoco-test-ambient-workspace-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("schema.dinoco");
-    let schema = std::fs::read_to_string(SCHEMA)?.replace(
-        "config {\n    database = \"postgresql\"\n    database_url = env(\"DATABASE_URL\")\n}",
-        r#"config {
-    workspace {
-        dev {
-            database     = "sqlite"
-            database_url = env("DEV_DATABASE_URL")
-            with_logger  = true
-        }
+const ENTITIES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/test_ambient/entities/accounts.dinoco");
 
-        prod {
-            database     = "postgresql"
-            database_url = env("PROD_DATABASE_URL")
-        }
+const WORKSPACES: &str = r#"database Dev {
+    database      = "sqlite"
+    database_url  = env("DEV_DATABASE_URL")
+    models_folder = "entities"
+}
+
+database Prod {
+    database      = "postgresql"
+    database_url  = env("PROD_DATABASE_URL")
+    models_folder = "entities"
+}
+
+database Audit {
+    database      = "sqlite"
+    database_url  = env("AUDIT_DATABASE_URL")
+    models_folder = "audit"
+}
+
+workspace {
+    dev {
+        database Dev
     }
-}"#,
-    );
-    assert!(schema.contains("workspace {"), "fixture config block was replaced");
-    std::fs::write(&path, schema)?;
 
-    let dev = TestAmbient::new().schema(&path).workspace("dev").create().await?;
-    assert!(dev.backend.logger_enabled(), "the dev workspace enables the logger");
+    prod {
+        database Prod
+    }
+
+    all {
+        with_multi_database true
+        databases [Dev, Audit]
+    }
+}
+"#;
+
+/// A project of three databases in a temporary folder.
+fn workspace_project() -> anyhow::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir_all(dir.path().join("entities"))?;
+    std::fs::create_dir_all(dir.path().join("audit"))?;
+    std::fs::copy(ENTITIES, dir.path().join("entities/accounts.dinoco"))?;
+    std::fs::write(dir.path().join("audit/log.dinoco"), "model Log {\n    id String @id\n}\n")?;
+    std::fs::write(dir.path().join("schema.dinoco"), WORKSPACES)?;
+    Ok(dir)
+}
+
+#[tokio::test]
+async fn test_ambient_builds_the_databases_of_the_chosen_workspace() -> anyhow::Result<()> {
+    let dir = workspace_project()?;
+    let path = dir.path().join("schema.dinoco");
+
+    let dev = TestAmbient::new().schema(&path).workspace("dev").with_logger(true).create().await?;
+    assert_eq!(dev.databases().iter().map(|database| database.name()).collect::<Vec<_>>(), ["Dev"]);
+    assert!(dev.databases()[0].backend().logger_enabled(), "with_logger(true) reaches every database");
     insert_into::<Account>().values(&account("account-1", "ada@dinoco.rs")).execute(&dev).await?;
     assert_eq!(find_many::<Account>().execute(&dev).await?.len(), 1);
     assert!(find_first::<Account>().where_(|account| account.id.eq("account-1")).execute(&dev).await?.is_some());
 
+    // Prod runs PostgreSQL; the ambient builds it in SQLite all the same.
     let prod = TestAmbient::new().schema(&path).workspace("prod").create().await?;
-    assert!(!prod.backend.logger_enabled(), "the prod workspace keeps the default logger");
+    assert_eq!(prod.databases()[0].name(), "Prod");
+    assert!(!prod.databases()[0].backend().logger_enabled(), "the logger stays off by default");
+    assert!(find_many::<Account>().execute(&prod).await?.is_empty(), "each ambient starts empty");
+
+    let all = TestAmbient::new().schema(&path).workspace("all").create().await?;
+    assert_eq!(all.databases().iter().map(|database| database.name()).collect::<Vec<_>>(), ["Dev", "Audit"]);
+    // `Account` here names no database, and the client runs two.
+    let error = find_many::<Account>().execute(&all).await.expect_err("an unrouted model must fail");
+    assert!(format!("{error:#}").contains("names no database"), "{error:#}");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_ambient_needs_a_workspace_that_exists() -> anyhow::Result<()> {
+    let dir = workspace_project()?;
+    let path = dir.path().join("schema.dinoco");
 
     let Err(error) = TestAmbient::new().schema(&path).workspace("staging").create().await else {
         panic!("an unknown workspace must fail");
     };
-    assert!(error.to_string().contains("workspace `staging` was not found"), "{error:#}");
+    assert!(format!("{error:#}").contains("Workspace `staging` is not declared"), "{error:#}");
 
-    let _ = std::fs::remove_dir_all(dir);
+    let Err(error) = TestAmbient::new().schema(&path).create().await else {
+        panic!("several workspaces need a choice");
+    };
+    assert!(format!("{error:#}").contains("declares several workspaces"), "{error:#}");
+
     Ok(())
 }
 
@@ -274,12 +323,23 @@ async fn test_ambient_reports_an_invalid_schema() -> anyhow::Result<()> {
     let dir = std::env::temp_dir().join(format!("dinoco-test-ambient-invalid-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let path = dir.join("schema.dinoco");
-    std::fs::write(&path, "model Broken {\n    id String @id\n    owner Missing?\n}\n")?;
+    std::fs::write(&path, "model Broken {\n    id String @id\n}\n")?;
 
     let Err(error) = TestAmbient::new().schema(&path).create().await else {
-        panic!("an invalid schema must fail");
+        panic!("models in schema.dinoco must fail");
     };
     assert!(format!("{error:#}").contains("failed to compile"), "{error:#}");
+
+    dinoco_tests::write_project(
+        &dir,
+        "database Main {\n    database = \"sqlite\"\n    database_url = env(\"DATABASE_URL\")\n}\nmodel Broken {\n    id String @id\n    owner Missing?\n}\n",
+    )?;
+    let Err(error) = TestAmbient::new().schema(&path).create().await else {
+        panic!("an unknown type must fail");
+    };
+    let error = format!("{error:#}");
+    assert!(error.contains("failed to compile database `Main`"), "{error}");
+    assert!(error.contains("unknown type `Missing`"), "{error}");
 
     let _ = std::fs::remove_dir_all(dir);
     Ok(())

@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::Context;
 use dinoco_engine::{
@@ -268,17 +270,20 @@ impl CliDatabase {
 
                 conn.interact(move |conn| -> anyhow::Result<()> {
                     with_sqlite_foreign_keys_suspended(conn, rebuild, |conn| {
-                        let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                        transaction.pragma_update(None, "defer_foreign_keys", true)?;
-                        ensure_sqlite_migration_checksum_guard(&transaction)?;
-                        transaction.authorizer(Some(sqlite_migration_authorizer))?;
-                        let execution =
-                            statements.iter().try_for_each(|statement| transaction.execute_batch(statement));
-                        transaction.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-                        execution?;
-                        ensure_sqlite_foreign_key_integrity(&transaction)?;
-                        transaction.commit()?;
-                        Ok(())
+                        with_migration_authorizer(conn, |conn, authorizer| {
+                            let transaction =
+                                conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                            transaction.pragma_update(None, "defer_foreign_keys", true)?;
+                            ensure_sqlite_migration_checksum_guard(&transaction)?;
+                            authorizer.check(true);
+                            let execution =
+                                statements.iter().try_for_each(|statement| transaction.execute_batch(statement));
+                            authorizer.allow_all();
+                            execution?;
+                            ensure_sqlite_foreign_key_integrity(&transaction)?;
+                            transaction.commit()?;
+                            Ok(())
+                        })
                     })
                 })
                 .await
@@ -340,19 +345,17 @@ impl CliDatabase {
         conn.interact(move |conn| -> anyhow::Result<()> {
             let rebuild = sql.contains("dinoco-sqlite-table-rebuild");
             with_sqlite_foreign_keys_suspended(conn, rebuild, |conn| {
-                let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                transaction.pragma_update(None, "defer_foreign_keys", true)?;
-                if generated {
-                    transaction.authorizer(Some(sqlite_migration_authorizer))?;
-                } else {
-                    transaction.authorizer(Some(sqlite_custom_migration_authorizer))?;
-                }
-                let replay = transaction.execute_batch(&sql);
-                transaction.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
-                replay?;
-                ensure_sqlite_foreign_key_integrity(&transaction)?;
-                transaction.commit()?;
-                Ok(())
+                with_migration_authorizer(conn, |conn, authorizer| {
+                    let transaction = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    transaction.pragma_update(None, "defer_foreign_keys", true)?;
+                    authorizer.check(generated);
+                    let replay = transaction.execute_batch(&sql);
+                    authorizer.allow_all();
+                    replay?;
+                    ensure_sqlite_foreign_key_integrity(&transaction)?;
+                    transaction.commit()?;
+                    Ok(())
+                })
             })
         })
         .await
@@ -374,7 +377,9 @@ impl CliDatabase {
         conn.interact(move |conn| -> anyhow::Result<bool> {
             let rebuild = sql.contains("dinoco-sqlite-table-rebuild");
             with_sqlite_foreign_keys_suspended(conn, rebuild, |conn| {
-                apply_sqlite_migration_transaction(conn, &name, &sql, &checksum, generated)
+                with_migration_authorizer(conn, |conn, authorizer| {
+                    apply_sqlite_migration_transaction(conn, authorizer, &name, &sql, &checksum, generated)
+                })
             })
         })
         .await
@@ -2194,6 +2199,7 @@ fn is_migration_metadata_table(table: &str) -> bool {
 
 fn apply_sqlite_migration_transaction(
     connection: &mut rusqlite::Connection,
+    authorizer: &MigrationAuthorizer,
     name: &str,
     sql: &str,
     checksum: &str,
@@ -2239,13 +2245,9 @@ fn apply_sqlite_migration_transaction(
         return Ok(false);
     }
 
-    if generated {
-        transaction.authorizer(Some(sqlite_migration_authorizer))?;
-    } else {
-        transaction.authorizer(Some(sqlite_custom_migration_authorizer))?;
-    }
+    authorizer.check(generated);
     let application = transaction.execute_batch(sql);
-    transaction.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)?;
+    authorizer.allow_all();
     application?;
     transaction.execute("INSERT OR IGNORE INTO dinoco_migrations (name) VALUES (?1)", [name])?;
     transaction.execute(
@@ -2261,6 +2263,53 @@ fn apply_sqlite_migration_transaction(
     ensure_sqlite_foreign_key_integrity(&transaction)?;
     transaction.commit()?;
     Ok(true)
+}
+
+/// Which statements the migration authorizer checks. rusqlite installs an
+/// authorizer on the connection (through `&mut Connection`), which a
+/// transaction keeps borrowed, so it is installed before the transaction
+/// begins and switched on only around the migration's own statements.
+struct MigrationAuthorizer(Arc<AtomicU8>);
+
+impl MigrationAuthorizer {
+    const ALLOW_ALL: u8 = 0;
+    const GENERATED: u8 = 1;
+    const CUSTOM: u8 = 2;
+
+    /// Checks the statements of a generated migration, or of one written
+    /// by hand.
+    fn check(&self, generated: bool) {
+        self.0.store(if generated { Self::GENERATED } else { Self::CUSTOM }, Ordering::Relaxed);
+    }
+
+    fn allow_all(&self) {
+        self.0.store(Self::ALLOW_ALL, Ordering::Relaxed);
+    }
+}
+
+/// Runs `operation` with the migration authorizer installed on `connection`,
+/// letting every statement through until the operation switches it on, and
+/// removes it afterwards.
+fn with_migration_authorizer<T>(
+    connection: &mut rusqlite::Connection,
+    operation: impl FnOnce(&mut rusqlite::Connection, &MigrationAuthorizer) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let authorizer = MigrationAuthorizer(Arc::new(AtomicU8::new(MigrationAuthorizer::ALLOW_ALL)));
+    let mode = Arc::clone(&authorizer.0);
+    connection.authorizer(Some(move |context: AuthContext<'_>| match mode.load(Ordering::Relaxed) {
+        MigrationAuthorizer::GENERATED => sqlite_migration_authorizer(context),
+        MigrationAuthorizer::CUSTOM => sqlite_custom_migration_authorizer(context),
+        _ => Authorization::Allow,
+    }))?;
+    let result = operation(connection, &authorizer);
+    let removed = connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    match (result, removed) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => {
+            Err(anyhow::Error::from(error).context("failed to remove the SQLite migration authorizer"))
+        }
+    }
 }
 
 fn with_sqlite_foreign_keys_suspended<T>(
@@ -2459,8 +2508,10 @@ async fn postgres_reset_contents(adapter: &PostgresAdapter) -> anyhow::Result<Re
     let names = |rows: Vec<dinoco_engine::tokio_postgres::Row>| {
         rows.iter().map(|row| row.try_get::<_, String>(0)).collect::<Result<Vec<_>, _>>()
     };
-    let tables =
-        names(conn.query("SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename", &[]).await?)?;
+    let tables = names(
+        conn.query("SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = 'public' ORDER BY tablename", &[])
+            .await?,
+    )?;
     let enums = names(
         conn.query(
             "SELECT t.typname FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
@@ -2494,8 +2545,12 @@ async fn reset_postgres(adapter: &PostgresAdapter, contents: &ResetContents) -> 
         statements.push(format!("DROP TABLE IF EXISTS {tables} CASCADE"));
     }
     if !contents.enums.is_empty() {
-        let enums =
-            contents.enums.iter().map(|name| format!("public.{}", postgres_identifier(name))).collect::<Vec<_>>().join(", ");
+        let enums = contents
+            .enums
+            .iter()
+            .map(|name| format!("public.{}", postgres_identifier(name)))
+            .collect::<Vec<_>>()
+            .join(", ");
         statements.push(format!("DROP TYPE IF EXISTS {enums} CASCADE"));
     }
     execute_postgres_transaction(adapter, &statements).await

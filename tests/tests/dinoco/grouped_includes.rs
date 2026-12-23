@@ -12,14 +12,14 @@
 
 use std::future::Future;
 
+use dinoco::DinocoClient;
 use dinoco::chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use dinoco::serde::{Deserialize, Serialize};
 use dinoco::{
     DinocoRuntimeStruct, DinocoValue, Entity, EntityExtend, InsertQuery, find_many, insert_many, transaction,
 };
 use dinoco_engine::{
-    Backend, DinocoAdapter, DinocoClient, DinocoSqlCompiler, MigrationColumnType, MySqlAdapter, PostgresAdapter,
-    SqliteAdapter,
+    Backend, DinocoAdapter, DinocoSqlCompiler, MigrationColumnType, MySqlAdapter, PostgresAdapter, SqliteAdapter,
 };
 use dinoco_tests::{column, create_table, drop_table, nullable, primary};
 
@@ -262,8 +262,8 @@ async fn seed(client: &DinocoClient) -> anyhow::Result<()> {
         .execute(client)
         .await?;
     let link = |account: &str, tag: &str| vec![DinocoValue::from(account), DinocoValue::from(tag)];
-    client
-        .backend
+    client.databases()[0]
+        .backend()
         .insert(InsertQuery {
             table: "_gi_account_to_gi_tag",
             fields: vec!["account_id", "tag_id"],

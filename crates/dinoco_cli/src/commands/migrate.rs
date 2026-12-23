@@ -14,7 +14,7 @@ use crate::db::CliDatabase;
 use crate::error::{CliError, WithCliError};
 use crate::prompt;
 use crate::schema::{
-    Database, Questions, RuntimeConfig, SchemaSource, read_schema_for_workspace, runtime_config, select_schema,
+    Database, DatabaseTarget, Questions, RuntimeConfig, SAVED_SCHEMA_DIR, SchemaSource, Target, select_target,
 };
 use crate::sql::{
     EnumValueReplacement, MigrationPlan, MigrationStep, PlanOptions, SqliteForeignKeyCheck, SqliteTableRebuild,
@@ -47,19 +47,85 @@ enum Mode {
     RepairDrift(MigrationPlan),
 }
 
+/// `dinoco migrate generate`: generates and applies a migration for each
+/// database of the workspace (or the one `--database` names), applies it to
+/// the database's fallback too, then regenerates the models once.
 pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
-    let mut decisions = Decisions::new(&options)?;
-    let selected = select_schema(
+    let decisions = Decisions::new(&options)?;
+    let target = select_target(
         options.workspace.as_deref(),
+        options.database.as_deref(),
         options.schema_from.as_deref(),
-        Questions { workspace: WORKSPACE_QUESTION, schema: Some("Which schema do you want to apply?") },
+        Questions {
+            workspace: WORKSPACE_QUESTION,
+            database: Some("Which database do you want to generate the migration for?"),
+            schema: Some("Which models do you want to apply?"),
+        },
     )?;
-    let (schema, source) = (selected.schema, selected.source);
-    let workspace = selected.workspace.as_deref();
-    let config = runtime_config(&schema)?;
-    let migrations_root = migrations_root(workspace);
-    print_target(&config, workspace, Some(&source), &migrations_root);
-    ensure_names_fit(&schema, config.database)?;
+    // A table or enum name means something in one database only.
+    if target.databases.len() > 1
+        && !(options.renames.is_empty() && options.rejected_renames.is_empty() && options.enum_replacements.is_empty())
+    {
+        return Err(CliError::usage("--rename, --no-rename and --replace-enum-value apply to one database.")
+            .detail(
+                "Databases",
+                target.databases.iter().map(|database| database.name.as_str()).collect::<Vec<_>>().join(", "),
+            )
+            .hint("Pass --database too, to pick the database they apply to.")
+            .into());
+    }
+
+    let mut regenerate = false;
+    let mut fallback_failure = None;
+    for database in &target.databases {
+        // Each database answers its own questions: a rename confirmed for
+        // one has nothing to match in the next.
+        if !generate_database(&target, database, decisions.clone()).await? {
+            continue;
+        }
+        regenerate = true;
+        // The database has every migration now; its fallback receives them.
+        if let Some(fallback) = target.fallback_of(&database.name) {
+            if let Err(error) = apply_migrations(&target, &fallback.name, &database.schema).await {
+                fallback_failure = Some((database.name.clone(), fallback.name.clone(), error));
+                break;
+            }
+        }
+    }
+
+    if regenerate {
+        crate::runner::generate_models(&target)?;
+        ui::success("Rust models generated at dinoco/models/");
+    }
+    if let Some((primary, fallback, error)) = fallback_failure {
+        return Err(error.context(
+            CliError::failure(format!(
+                "The migrations of `{primary}` could not be applied to its fallback `{fallback}`."
+            ))
+            .reason(format!("`{primary}` is migrated and the models were regenerated, but `{fallback}` is behind."))
+            .hint(format!(
+                "Fix the cause below, then run `{} --database {primary}`.",
+                super::command_line("migrate run", target.workspace())
+            )),
+        ));
+    }
+    Ok(())
+}
+
+/// Generates the migration of one database of `target`, and applies it unless
+/// `--create-only`. Returns whether the database now has every migration
+/// applied, so its fallback receives them and the models are regenerated.
+async fn generate_database(
+    target: &Target,
+    database: &DatabaseTarget,
+    mut decisions: Decisions,
+) -> anyhow::Result<bool> {
+    let schema = &database.schema;
+    let workspace = target.workspace();
+    let config = target.runtime_config(&database.name)?;
+    let migrations_root = target.migrations_dir(&database.name);
+    print_target(target, &config, Some(&database.source), &migrations_root);
+    ensure_names_fit(schema, config.database)?;
 
     let db = CliDatabase::connect(&config).await?;
     db.adopt_legacy_migration_history().await?;
@@ -78,7 +144,7 @@ pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
     let current = db.inspect_schema().await?;
     let history = inspect_sqlite_migration_history(&db, &config, &migrations).await?;
     let server_history = inspect_server_migration_history(&db, &config, &migrations).await?;
-    let desired = inspect_shadow_schema(&db, &config, &schema).await?;
+    let desired = inspect_shadow_schema(&db, &config, schema).await?;
     if let Some(server_history) = &server_history {
         let pending = server_history.pending_names(&migrations)?;
         if !pending.is_empty() {
@@ -110,7 +176,7 @@ pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
                 super::command_line("migrate run", workspace),
                 pending.join(", ")
             ));
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -127,11 +193,9 @@ pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
             let latest = server_history.applied.last().expect("legacy history is not empty");
             db.record_server_schema_snapshot(latest, &current).await?;
             persist_legacy_checksums(&db, history.as_ref(), Some(server_history)).await?;
-            crate::watch::sync(&db, &schema, &config).await?;
-            crate::runner::generate_models(&schema, workspace, &source)?;
+            crate::watch::sync(&db, schema, &config).await?;
             ui::success("Legacy migration history adopted with a canonical schema snapshot.");
-            ui::success("Rust models generated at dinoco/models/");
-            return Ok(());
+            return Ok(true);
         }
         ui::info("Legacy migration history will be normalized through a new data-preserving migration.");
     }
@@ -222,14 +286,12 @@ pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
     if migration_plan.steps.is_empty() && !repairing_drift {
         if decisions.create_only {
             ui::info("No schema changes were found. Nothing was written.");
-            return Ok(());
+            return Ok(false);
         }
         persist_legacy_checksums(&db, history.as_ref(), server_history.as_ref()).await?;
         ui::info("No schema changes were found.");
-        crate::watch::sync(&db, &schema, &config).await?;
-        crate::runner::generate_models(&schema, workspace, &source)?;
-        ui::success("Rust models generated at dinoco/models/");
-        return Ok(());
+        crate::watch::sync(&db, schema, &config).await?;
+        return Ok(true);
     }
 
     if migration_plan.steps.is_empty() {
@@ -247,11 +309,9 @@ pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
                 .reason("The repair failed and all changes were rolled back.")
         })?;
         ensure_live_schema_matches(&db, &desired).await?;
-        crate::watch::sync(&db, &schema, &config).await?;
-        crate::runner::generate_models(&schema, workspace, &source)?;
+        crate::watch::sync(&db, schema, &config).await?;
         ui::success("Schema drift repaired; no new migration was needed because the Dinoco schema did not change.");
-        ui::success("Rust models generated at dinoco/models/");
-        return Ok(());
+        return Ok(true);
     }
 
     if repairing_drift && !live_plan.steps.is_empty() {
@@ -269,7 +329,7 @@ pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
     }
     decisions.check_rename_options(&[&live_plan, &migration_plan])?;
 
-    let replacements = decisions.resolve_enum_replacements(&db, &current, &desired_database_schema(&schema)).await?;
+    let replacements = decisions.resolve_enum_replacements(&db, &current, &desired_database_schema(schema)).await?;
     if !replacements.is_empty() {
         render_replacements(&replacements);
         for plan in [&mut live_plan, &mut migration_plan] {
@@ -297,11 +357,17 @@ pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
         ui::line("The migration is not applied and the Rust models are not regenerated.");
     } else {
         if repairing_drift {
-            ui::line(format!("2. Repair and migrate the {} database", config.database_label()));
+            ui::line(format!("2. Repair and migrate `{}`", config.title()));
         } else {
-            ui::line(format!("2. Apply the migration to the {} database", config.database_label()));
+            ui::line(format!("2. Apply the migration to `{}`", config.title()));
         }
-        ui::line("3. Regenerate the Rust models in dinoco/models/");
+        match target.fallback_of(&database.name) {
+            Some(fallback) => {
+                ui::line(format!("3. Apply it to the fallback `{}`", fallback.name));
+                ui::line("4. Regenerate the Rust models in dinoco/models/");
+            }
+            None => ui::line("3. Regenerate the Rust models in dinoco/models/"),
+        }
     }
     ui::blank();
 
@@ -319,7 +385,7 @@ pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
 
     let migration_dir = publish_migration_artifacts(
         &migrations_root,
-        workspace,
+        &database.name,
         &migration_name,
         &up_sql,
         &down_statements.join("\n\n"),
@@ -334,7 +400,7 @@ pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
             "3. Run `{}` to regenerate the Rust models",
             super::command_line("models generate", workspace)
         ));
-        return Ok(());
+        return Ok(false);
     }
 
     persist_legacy_checksums(&db, history.as_ref(), server_history.as_ref()).await?;
@@ -362,31 +428,28 @@ pub async fn generate_with(options: GenerateOptions) -> anyhow::Result<()> {
     if !db.is_sqlite() {
         db.record_server_schema_snapshot(&migration_name, &desired).await?;
     }
-    crate::watch::sync(&db, &schema, &config).await?;
-    crate::runner::generate_models(&schema, workspace, &source)?;
+    crate::watch::sync(&db, schema, &config).await?;
 
     ui::success(format!("Migration generated and applied: {}", migration_dir.display()));
-    ui::success("Rust models generated at dinoco/models/");
-
-    Ok(())
+    Ok(true)
 }
 
-fn print_target(
-    config: &RuntimeConfig,
-    workspace: Option<&str>,
-    source: Option<&SchemaSource>,
-    migrations_root: &Path,
-) {
+/// The Target section of one database. `source`: where its models come
+/// from, for commands that read them.
+fn print_target(target: &Target, config: &RuntimeConfig, source: Option<&SchemaSource>, migrations_root: &Path) {
     ui::heading("Target");
     let mut fields = Vec::new();
-    if let Some(workspace) = workspace {
+    if let Some(workspace) = target.workspace() {
         fields.push(("Workspace", workspace.to_string()));
-        if let Some(source) = source {
-            fields.push(("Schema", source.label()));
-        }
     }
-    fields.push(("Database", config.database_label().to_string()));
+    fields.push(("Database", config.title()));
+    if let Some(primary) = target.project.primary_of(&config.name) {
+        fields.push(("Fallback of", primary.name.clone()));
+    }
     fields.push(("Location", crate::db::redact_database_url(&config.database_url)));
+    if let Some(source) = source {
+        fields.push(("Models", target.source_label(&config.name, source)));
+    }
     fields.push(("Migrations", format!("{}/", migrations_root.display())));
     ui::fields(&fields);
 }
@@ -1044,10 +1107,39 @@ async fn repair_pending_history_drift(
 }
 
 pub async fn run(workspace: Option<String>) -> anyhow::Result<()> {
-    let (_, schema, workspace) = read_schema_for_workspace(workspace.as_deref(), WORKSPACE_QUESTION)?;
-    let config = runtime_config(&schema)?;
-    let migrations_root = migrations_root(workspace.as_deref());
-    print_target(&config, workspace.as_deref(), None, &migrations_root);
+    run_with(workspace, None).await
+}
+
+/// `dinoco migrate run`: applies the pending migrations of every database of
+/// the workspace (or the one `database` names), each followed by its
+/// fallback.
+pub async fn run_with(workspace: Option<String>, database: Option<String>) -> anyhow::Result<()> {
+    let target = select_target(
+        workspace.as_deref(),
+        database.as_deref(),
+        None,
+        Questions {
+            workspace: WORKSPACE_QUESTION,
+            database: Some("Which database do you want to apply the migrations to?"),
+            schema: None,
+        },
+    )?;
+    for database in &target.databases {
+        apply_migrations(&target, &database.name, &database.schema).await?;
+        if let Some(fallback) = target.fallback_of(&database.name) {
+            apply_migrations(&target, &fallback.name, &database.schema).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Applies the pending migrations of database `name`'s folder to it; a
+/// fallback applies its primary's. `schema`: the models the migrations
+/// produce, for the watch publications.
+async fn apply_migrations(target: &Target, name: &str, schema: &dinoco_compiler::Schema) -> anyhow::Result<()> {
+    let config = target.runtime_config(name)?;
+    let migrations_root = target.migrations_dir(name);
+    print_target(target, &config, None, &migrations_root);
     let db = CliDatabase::connect(&config).await?;
     db.adopt_legacy_migration_history().await?;
 
@@ -1108,7 +1200,7 @@ pub async fn run(workspace: Option<String>) -> anyhow::Result<()> {
                     return Err(CliError::failure(
                         "Refusing to run pending migrations because this legacy server history has no canonical schema snapshot.",
                     )
-                    .hint("Reconcile schema.dinoco with the live database, then run `dinoco migrate generate` to adopt the history first.")
+                    .hint("Reconcile the models with the live database, then run `dinoco migrate generate` to adopt the history first.")
                     .into());
                 }
                 ui::info(
@@ -1208,7 +1300,7 @@ pub async fn run(workspace: Option<String>) -> anyhow::Result<()> {
     } else {
         ui::success(format!("Applied {}.", ui::plural(applied_count, "migration", "migrations")));
     }
-    crate::watch::sync(&db, &schema, &config).await?;
+    crate::watch::sync(&db, schema, &config).await?;
 
     Ok(())
 }
@@ -2701,11 +2793,6 @@ fn describe_step(step: &MigrationStep) -> String {
     }
 }
 
-fn migrations_root(workspace: Option<&str>) -> PathBuf {
-    let root = Path::new("dinoco/migrations");
-    workspace.map_or_else(|| root.to_path_buf(), |workspace| root.join(workspace))
-}
-
 fn migration_dirs(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
     if !path.exists() {
         return Ok(Vec::new());
@@ -2714,13 +2801,13 @@ fn migration_dirs(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
     fs::read_dir(path)?
         .map(|entry| Ok(entry?.path()))
         .filter(|entry: &anyhow::Result<PathBuf>| entry.as_ref().map(|path| path.is_dir()).unwrap_or(true))
-        // The workspace's saved schema (and its staging folder) sit next to
+        // The database's saved models (and their staging folder) sit next to
         // the migrations but aren't migrations.
         .filter(|entry: &anyhow::Result<PathBuf>| {
             entry.as_ref().map_or(true, |path| {
                 path.file_name()
                     .and_then(|name| name.to_str())
-                    .is_none_or(|name| name != crate::schema::WORKSPACE_SCHEMA_DIR && !name.starts_with('.'))
+                    .is_none_or(|name| name != SAVED_SCHEMA_DIR && !name.starts_with('.'))
             })
         })
         .collect()
@@ -2735,14 +2822,14 @@ fn write_migration_artifacts(directory: &Path, up: &str, down: &str) -> anyhow::
 
 fn publish_migration_artifacts(
     migrations: &Path,
-    workspace: Option<&str>,
+    database: &str,
     name: &str,
     up: &str,
     down: &str,
 ) -> anyhow::Result<PathBuf> {
     let destination = migrations.join(name);
     let staging_parent = Path::new("dinoco/.migration-staging");
-    let staging_root = staging_parent.join(workspace.unwrap_or("__default__"));
+    let staging_root = staging_parent.join(database);
     fs::create_dir_all(&staging_root).context("failed to create the migration staging directory")?;
     let staged = staging_root.join(name);
     fs::create_dir(&staged)

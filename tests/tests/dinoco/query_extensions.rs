@@ -1,6 +1,7 @@
+use dinoco::DinocoClient;
 use dinoco::{Entity, delete, delete_many, exists, find_first, find_many, insert_into, insert_many, update};
 use dinoco_engine::serde_json::json;
-use dinoco_engine::{Backend, DinocoAdapter, DinocoClient, MigrationColumnType, PostgresAdapter, SqliteAdapter};
+use dinoco_engine::{Backend, DinocoAdapter, MigrationColumnType, PostgresAdapter, SqliteAdapter};
 use dinoco_tests::{column, create_table, drop_table, primary};
 
 const POSTGRES_URL: &str = "postgres://dinoco:dinoco@localhost:5432/dinoco";
@@ -62,7 +63,7 @@ fn monotonic() -> u128 {
 
 async fn setup(name: &str) -> anyhow::Result<(DinocoClient, String)> {
     let (client, path) = client(name).await?;
-    let Backend::Sqlite(adapter) = &client.backend else { unreachable!("sqlite test") };
+    let Backend::Sqlite(adapter) = client.databases()[0].backend() else { unreachable!("sqlite test") };
 
     create_table(
         adapter,

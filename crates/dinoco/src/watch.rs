@@ -7,11 +7,15 @@
 use std::future::{Future, Ready, ready};
 use std::marker::PhantomData;
 
-use dinoco_engine::{Backend, DatabaseError, DinocoClient, DinocoWatch};
+use dinoco_engine::{Backend, DatabaseError, DinocoWatch};
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use dinoco_engine::{WatchSetupError, WatchedChange};
 use futures_util::FutureExt;
 use futures_util::future::Map;
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+use crate::DatabaseClient;
+use crate::{DinocoClient, Route};
 
 /// A change to a watched model, read from the database log once its
 /// transaction committed.
@@ -177,9 +181,10 @@ impl<M: DinocoWatch, F, H> Watch<M, F, H> {
     /// returns an error. Drop the future (for example in `tokio::select!`) to
     /// stop watching.
     ///
-    /// The watch connects with the client's replication URL
-    /// (`config.replication_url`), or with its primary URL when none is set.
-    /// Each running watch holds one connection; on PostgreSQL it also holds a
+    /// The watch reads the database of `M` (the first of a model several
+    /// databases declare). It connects with that database's
+    /// `replication_url`, or with its primary URL when none is set. Each
+    /// running watch holds one connection; on PostgreSQL it also holds a
     /// temporary replication slot, dropped with the connection.
     pub async fn observer<R, Marker>(self, client: &DinocoClient) -> Result<(), WatchError>
     where
@@ -190,13 +195,17 @@ impl<M: DinocoWatch, F, H> Watch<M, F, H> {
         // Each loop holds a connection, its buffers and a handler's future
         // for as long as the watch runs; boxed, once per watch, they stay out
         // of the future of whoever awaits the watch.
-        match &client.backend {
+        let database = client
+            .route(Route::of::<M>(false))
+            .map_err(|error| WatchError::NotConfigured { table: M::TABLE_NAME, reason: error.to_string() })?
+            .database;
+        match database.backend() {
             #[cfg(feature = "postgres")]
             Backend::Postgres(_) | Backend::PgBouncer(_) => {
-                Box::pin(observe_postgres(stream_url::<M>(client)?, self.filter, self.handler)).await
+                Box::pin(observe_postgres(stream_url::<M>(database)?, self.filter, self.handler)).await
             }
             #[cfg(feature = "mysql")]
-            Backend::Mysql(_) => Box::pin(observe_mysql(stream_url::<M>(client)?, self.filter, self.handler)).await,
+            Backend::Mysql(_) => Box::pin(observe_mysql(stream_url::<M>(database)?, self.filter, self.handler)).await,
             #[cfg(feature = "sqlite")]
             Backend::Sqlite(_) => Err(WatchError::Unsupported("SQLite")),
         }
@@ -205,17 +214,18 @@ impl<M: DinocoWatch, F, H> Watch<M, F, H> {
 
 /// The URL a watch of `M` connects with.
 #[cfg(any(feature = "postgres", feature = "mysql"))]
-fn stream_url<M: DinocoWatch>(client: &DinocoClient) -> Result<&str, WatchError> {
-    if let Some(url) = client.replication_url() {
+fn stream_url<M: DinocoWatch>(database: &DatabaseClient) -> Result<&str, WatchError> {
+    if let Some(url) = database.replication_url() {
         return Ok(url);
     }
-    match &client.backend {
+    match database.backend() {
         #[cfg(feature = "postgres")]
         Backend::Postgres(adapter) => Ok(&adapter.url),
         #[cfg(feature = "postgres")]
         Backend::PgBouncer(_) => Err(WatchError::NotConfigured {
             table: M::TABLE_NAME,
-            reason: "PgBouncer cannot carry replication connections; set config.replication_url to a direct URL"
+            reason: "PgBouncer cannot carry replication connections; set the database's replication_url to a \
+                     direct URL"
                 .to_owned(),
         }),
         #[cfg(feature = "mysql")]
